@@ -1,0 +1,6 @@
+{
+  "name": "Diário de Obra & Vistoria",
+  "description": "Aplicativo offline de campo para vistoria rodoviária com mapa GeoJSON, GPS com identificação automática de trecho SRE, registro fotográfico e exportação de relatório PDF e GeoJSON.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
