@@ -106,8 +106,56 @@ export interface GpsPosition {
   timestamp: number;
 }
 
+/**
+ * Individual photo / inspection occurrence inside a consolidated VistoriaReport.
+ */
+export interface VistoriaPonto {
+  id: string;
+  data: string;
+  hora: string;
+  latitude: number | null;
+  longitude: number | null;
+  lote?: string;
+  trechoSre: string;
+  estacaKm: string;
+  categoria: VistoriaCategoria;
+  status: VistoriaStatus;
+  observacoes: string;
+  fotoDataUrl?: string;
+  fotoTamanhoKb?: number;
+  fotoArquivoNome?: string;
+  gpsOrigem?: string;
+  createdAt: number;
+}
+
+/**
+ * Consolidated field inspection report containing multiple photos/occurrences
+ * for a single Obra and inspection date/title.
+ */
+export interface VistoriaReport {
+  id: string;
+  titulo: string;
+  data: string;
+  obraId?: string;
+  nomeObra?: string;
+  rodovia?: string;
+  trecho?: string;
+  lote?: string;
+  trechoSre: string;
+  fiscalResponsavel?: string;
+  itens: VistoriaPonto[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * Flattened single-point view used by map markers, PDF rows, Excel/KML/ZIP/GeoJSON exports,
+ * and backwards-compatible migration of legacy v1 backups.
+ */
 export interface VistoriaRecord {
   id: string;
+  vistoriaId?: string;
+  tituloVistoria?: string;
   data: string;
   hora: string;
   latitude: number | null;
@@ -125,6 +173,7 @@ export interface VistoriaRecord {
   observacoes: string;
   fotoDataUrl?: string;
   fotoTamanhoKb?: number;
+  fotoArquivoNome?: string;
   createdAt: number;
 }
 
@@ -134,5 +183,5 @@ export interface BackupPayload {
   exportedAt: string;
   activeObraId: string | null;
   obras: ObraRecord[];
-  vistorias: VistoriaRecord[];
+  vistorias: Array<VistoriaReport | VistoriaRecord>;
 }

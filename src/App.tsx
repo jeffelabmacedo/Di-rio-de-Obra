@@ -1,6 +1,6 @@
 import * as turf from '@turf/turf';
 import { Building2, ClipboardList, Map as MapIcon, PlusCircle, WifiOff } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { InspectionFormTab } from './components/InspectionFormTab';
 import { MapTab } from './components/MapTab';
 import { ObrasTab } from './components/ObrasTab';
@@ -12,16 +12,18 @@ import type {
   ObraRecord,
   RoadSegment,
   TabId,
-  VistoriaRecord,
+  VistoriaReport,
 } from './types';
 import { findNearestSegment } from './utils/geoParser';
 import {
   deleteObra,
   deleteVistoria,
+  flattenVistoriaReports,
   getAllObras,
   getAllVistorias,
   getStoredNetwork,
   loadActiveObraId,
+  requestPersistentOfflineStorage,
   saveActiveObraId,
   saveObra,
   saveStoredNetwork,
@@ -34,13 +36,18 @@ export default function App() {
   const [networkFileName, setNetworkFileName] = useState<string | null>(null);
   const [gpsPosition, setGpsPosition] = useState<GpsPosition | null>(null);
   const [matchedSegment, setMatchedSegment] = useState<MatchedSegment | null>(null);
-  const [vistorias, setVistorias] = useState<VistoriaRecord[]>([]);
+  const [vistorias, setVistorias] = useState<VistoriaReport[]>([]);
   const [obras, setObras] = useState<ObraRecord[]>([]);
   const [activeObraId, setActiveObraId] = useState<string | null>(() => loadActiveObraId());
   const [focusObraTrigger, setFocusObraTrigger] = useState(0);
+  const [editingVistoriaId, setEditingVistoriaId] = useState<string | null>(null);
+  const [initialSelectedReportId, setInitialSelectedReportId] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+
+  // Flattened inspection points for map markers
+  const flattenedMapVistorias = useMemo(() => flattenVistoriaReports(vistorias), [vistorias]);
 
   // Hydrate offline IndexedDB data on startup
   const hydrateAll = useCallback(async (overrideActiveObraId?: string | null) => {
@@ -70,6 +77,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    requestPersistentOfflineStorage();
     hydrateAll();
   }, [hydrateAll]);
 
@@ -155,14 +163,19 @@ export default function App() {
     [gpsPosition]
   );
 
-  const handleSaveVistoria = useCallback(async (record: VistoriaRecord) => {
-    await saveVistoria(record);
-    setVistorias((prev) => [record, ...prev.filter((item) => item.id !== record.id)]);
+  const handleSaveVistoria = useCallback(async (report: VistoriaReport) => {
+    await saveVistoria(report);
+    setVistorias((prev) => {
+      const updated = [report, ...prev.filter((item) => item.id !== report.id)];
+      updated.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+      return updated;
+    });
   }, []);
 
   const handleDeleteVistoria = useCallback(async (id: string) => {
     await deleteVistoria(id);
     setVistorias((prev) => prev.filter((item) => item.id !== id));
+    setEditingVistoriaId((current) => (current === id ? null : current));
   }, []);
 
   const handleSaveObra = useCallback(async (obra: ObraRecord) => {
@@ -185,6 +198,18 @@ export default function App() {
   const handleSelectActiveObra = useCallback((id: string | null) => {
     setActiveObraId(id);
     saveActiveObraId(id);
+  }, []);
+
+  const handleContinueVistoria = useCallback((reportId: string) => {
+    setEditingVistoriaId(reportId);
+    setActiveTab('vistoria');
+  }, []);
+
+  const handleSavedNavigateToRecords = useCallback((openReportId?: string) => {
+    if (openReportId) {
+      setInitialSelectedReportId(openReportId);
+    }
+    setActiveTab('registros');
   }, []);
 
   return (
@@ -236,7 +261,7 @@ export default function App() {
             networkFileName={networkFileName}
             gpsPosition={gpsPosition}
             matchedSegment={matchedSegment}
-            vistorias={vistorias}
+            vistorias={flattenedMapVistorias}
             onLoadNetwork={handleLoadNetwork}
             onUpdatePosition={handleUpdatePosition}
             onSelectManualSegment={handleSelectManualSegment}
@@ -256,6 +281,7 @@ export default function App() {
             onSelectActiveObra={handleSelectActiveObra}
             onStartInspectionForObra={(id) => {
               handleSelectActiveObra(id);
+              setEditingVistoriaId(null);
               setActiveTab('vistoria');
             }}
             onViewObraOnMap={(id) => {
@@ -276,9 +302,12 @@ export default function App() {
             segments={segments}
             obras={obras}
             activeObraId={activeObraId}
+            vistorias={vistorias}
+            editingVistoriaId={editingVistoriaId}
             onSaveVistoria={handleSaveVistoria}
             onUpdatePosition={handleUpdatePosition}
-            onSavedNavigateToRecords={() => setActiveTab('registros')}
+            onSavedNavigateToRecords={handleSavedNavigateToRecords}
+            onClearEditingVistoria={() => setEditingVistoriaId(null)}
           />
         )}
 
@@ -288,8 +317,15 @@ export default function App() {
             obras={obras}
             activeObraId={activeObraId}
             networkFileName={networkFileName}
+            initialSelectedReportId={initialSelectedReportId}
+            onClearInitialSelectedReport={() => setInitialSelectedReportId(null)}
+            onSaveVistoria={handleSaveVistoria}
             onDeleteVistoria={handleDeleteVistoria}
-            onGoToNewInspection={() => setActiveTab('vistoria')}
+            onContinueVistoria={handleContinueVistoria}
+            onGoToNewInspection={() => {
+              setEditingVistoriaId(null);
+              setActiveTab('vistoria');
+            }}
           />
         )}
       </main>

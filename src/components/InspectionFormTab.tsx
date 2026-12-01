@@ -1,19 +1,23 @@
 import {
   AlertTriangle,
+  ArrowUpDown,
   Building2,
   Camera,
   Check,
   CheckCircle2,
   Crosshair,
+  FilePlus2,
   ImagePlus,
   Loader2,
+  MapPin,
   OctagonAlert,
+  Plus,
   RefreshCw,
-  Route,
   Save,
   Trash2,
+  X,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   VISTORIA_CATEGORIAS,
   VISTORIA_STATUSES,
@@ -22,7 +26,8 @@ import {
   type ObraRecord,
   type RoadSegment,
   type VistoriaCategoria,
-  type VistoriaRecord,
+  type VistoriaPonto,
+  type VistoriaReport,
   type VistoriaStatus,
 } from '../types';
 import { readPhotoExif } from '../utils/exifReader';
@@ -32,10 +37,18 @@ import {
   parseKmValueInput,
   resolveLoteByKm,
   resolveObraLinkedSegments,
-  type CalculatedKmResult,
 } from '../utils/geoParser';
-import { applyTechnicalFooterToDataUrl, compressImageFile } from '../utils/imageCompress';
-import { loadDraftMeta, saveDraftMeta } from '../utils/storage';
+import {
+  applyTechnicalFooterToDataUrl,
+  compressImageFile,
+  PHOTO_JPEG_QUALITY,
+  PHOTO_MAX_DIMENSION_PX,
+} from '../utils/imageCompress';
+import {
+  buildVistoriaPhotoFileName,
+  formatDateBr,
+  sortVistoriasByKmAscending,
+} from '../utils/officeExports';
 
 interface InspectionFormTabProps {
   gpsPosition: GpsPosition | null;
@@ -43,9 +56,12 @@ interface InspectionFormTabProps {
   segments: RoadSegment[];
   obras: ObraRecord[];
   activeObraId: string | null;
-  onSaveVistoria: (record: VistoriaRecord) => Promise<void>;
+  vistorias: VistoriaReport[];
+  editingVistoriaId: string | null;
+  onSaveVistoria: (report: VistoriaReport) => Promise<void>;
   onUpdatePosition: (pos: GpsPosition) => void;
-  onSavedNavigateToRecords: () => void;
+  onSavedNavigateToRecords: (openReportId?: string) => void;
+  onClearEditingVistoria: () => void;
 }
 
 function getTodayDateString(): string {
@@ -63,23 +79,39 @@ function getCurrentTimeString(): string {
   return `${hh}:${mm}`;
 }
 
-function resolveTargetSegmentsForObra(
-  obra: ObraRecord | null,
-  networkSegments: RoadSegment[]
-): { segments: RoadSegment[]; missingObraGeom: boolean } {
-  if (obra) {
-    const linked = resolveObraLinkedSegments(obra, networkSegments);
-    if (linked.length > 0) {
-      return { segments: linked, missingObraGeom: false };
-    }
-    return { segments: [], missingObraGeom: true };
+function buildSuggestedTitle(dateStr: string): string {
+  const parts = dateStr.split('-');
+  const months = [
+    'Jan',
+    'Fev',
+    'Mar',
+    'Abr',
+    'Mai',
+    'Jun',
+    'Jul',
+    'Ago',
+    'Set',
+    'Out',
+    'Nov',
+    'Dez',
+  ];
+  if (parts.length === 3) {
+    const mName = months[Number(parts[1]) - 1] || parts[1];
+    return `Vistoria Técnica - ${mName}/${parts[0]}`;
   }
-  return { segments: networkSegments, missingObraGeom: false };
+  return 'Vistoria Técnica';
+}
+
+function generateId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
 function getCurrentPositionPromise(timeoutMs = 7000): Promise<GpsPosition | null> {
   return new Promise((resolve) => {
-    if (!navigator.geolocation) {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
       resolve(null);
       return;
     }
@@ -98,1688 +130,1177 @@ function getCurrentPositionPromise(timeoutMs = 7000): Promise<GpsPosition | null
   });
 }
 
+function resolveTargetSegmentsForObra(
+  obra: ObraRecord | null,
+  networkSegments: RoadSegment[]
+): RoadSegment[] {
+  if (obra) {
+    const linked = resolveObraLinkedSegments(obra, networkSegments);
+    if (linked.length > 0) return linked;
+  }
+  return networkSegments;
+}
+
 export function InspectionFormTab({
   gpsPosition,
   matchedSegment,
   segments,
   obras,
   activeObraId,
+  vistorias,
+  editingVistoriaId,
   onSaveVistoria,
   onUpdatePosition,
   onSavedNavigateToRecords,
+  onClearEditingVistoria,
 }: InspectionFormTabProps) {
+  const galleryMultiInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
-  const galleryInputRef = useRef<HTMLInputElement | null>(null);
-  const isProcessingPhotoRef = useRef<boolean>(false);
+  // Keeps unstamped base images in memory only during active editing session for clean re-stamping if Km is edited
+  const rawPhotoCacheRef = useRef<Map<string, string>>(new Map());
 
-  const initialDraft = loadDraftMeta();
+  const [reportId, setReportId] = useState<string>(() => generateId());
+  const [createdAt, setCreatedAt] = useState<number>(() => Date.now());
+  const [isExistingReport, setIsExistingReport] = useState(false);
 
-  const [data, setData] = useState<string>(getTodayDateString);
-  const [hora, setHora] = useState<string>(getCurrentTimeString);
-  const [latitude, setLatitude] = useState<string>(
-    gpsPosition ? gpsPosition.lat.toFixed(6) : ''
-  );
-  const [longitude, setLongitude] = useState<string>(
-    gpsPosition ? gpsPosition.lng.toFixed(6) : ''
-  );
-
-  // Linked Obra fields
   const [obraId, setObraId] = useState<string>('');
-  const [nomeObra, setNomeObra] = useState<string>('');
-  const [lote, setLote] = useState<string>('');
-  const [fiscalResponsavel, setFiscalResponsavel] = useState<string>('');
-  const [obraMatchHint, setObraMatchHint] = useState<string | null>(null);
-  const [manualObraOverride, setManualObraOverride] = useState<boolean>(false);
-
-  const [trechoSre, setTrechoSre] = useState<string>(
-    matchedSegment?.segment.sreCode || initialDraft.trechoSre || ''
-  );
-  const [rodovia, setRodovia] = useState<string>(
-    matchedSegment?.segment.rodovia && matchedSegment.segment.rodovia !== 'Rodovia não informada'
-      ? matchedSegment.segment.rodovia
-      : ''
-  );
+  const [titulo, setTitulo] = useState<string>(() => buildSuggestedTitle(getTodayDateString()));
+  const [dataVistoria, setDataVistoria] = useState<string>(getTodayDateString);
+  const [rodovia, setRodovia] = useState<string>('');
   const [trecho, setTrecho] = useState<string>('');
-  const [estacaKm, setEstacaKm] = useState<string>(initialDraft.estacaKm || '');
-  const [manualKmOverride, setManualKmOverride] = useState<boolean>(false);
-  const [manualLoteOverride, setManualLoteOverride] = useState<boolean>(false);
-  const [kmDiagnostics, setKmDiagnostics] = useState<CalculatedKmResult | null>(null);
-  const [kmDiagWarning, setKmDiagWarning] = useState<string | null>(null);
-  const [autoLoteMatch, setAutoLoteMatch] = useState<string | null>(null);
-  const [photoSourceHint, setPhotoSourceHint] = useState<string | null>(null);
+  const [loteBase, setLoteBase] = useState<string>('');
+  const [trechoSreBase, setTrechoSreBase] = useState<string>('');
+  const [fiscalResponsavel, setFiscalResponsavel] = useState<string>('');
 
-  const [categoria, setCategoria] = useState<VistoriaCategoria>('Pavimento');
-  const [status, setStatus] = useState<VistoriaStatus>('Conforme');
-  const [observacoes, setObservacoes] = useState<string>('');
+  const [itens, setItens] = useState<VistoriaPonto[]>([]);
+  const [expandedPhotoItem, setExpandedPhotoItem] = useState<VistoriaPonto | null>(null);
 
-  const [rawFotoDataUrl, setRawFotoDataUrl] = useState<string | undefined>(undefined);
-  const [fotoDataUrl, setFotoDataUrl] = useState<string | undefined>(undefined);
-  const [fotoTamanhoKb, setFotoTamanhoKb] = useState<number | undefined>(undefined);
-
-  const [isCompressingPhoto, setIsCompressingPhoto] = useState(false);
-  const [isUpdatingGps, setIsUpdatingGps] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+    stage: string;
+  } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(
     null
   );
+  const [restampingItemId, setRestampingItemId] = useState<string | null>(null);
 
-  const resolveEffectiveLoteForObra = (
-    targetObra: ObraRecord | null | undefined,
-    kmValue: number | null,
-    fallbackLote: string,
-    allowAutoOverride = true
-  ): { effectiveLote: string; matchedRangeLote: string | null } => {
-    const matchedRangeLote =
-      targetObra && kmValue !== null && Number.isFinite(kmValue)
-        ? resolveLoteByKm(targetObra, kmValue)
-        : null;
+  const selectedObra = useMemo(
+    () => (obraId ? obras.find((o) => o.id === obraId) || null : null),
+    [obraId, obras]
+  );
 
-    if (allowAutoOverride && matchedRangeLote) {
-      return { effectiveLote: matchedRangeLote, matchedRangeLote };
-    }
-
-    return {
-      effectiveLote: fallbackLote,
-      matchedRangeLote,
-    };
-  };
-
-  const restampExistingPhoto = async (overrides: {
-    nomeObra?: string;
-    lote?: string;
-    rodovia?: string;
-    trecho?: string;
-    estacaKm?: string;
-    latitude?: string;
-    longitude?: string;
-    data?: string;
-    hora?: string;
-  }) => {
-    if (!rawFotoDataUrl) return;
-    try {
-      const stamped = await applyTechnicalFooterToDataUrl(rawFotoDataUrl, {
-        nomeObra: overrides.nomeObra ?? nomeObra,
-        lote: overrides.lote ?? lote,
-        rodovia: overrides.rodovia ?? rodovia,
-        trecho: overrides.trecho ?? trecho,
-        estacaKm: overrides.estacaKm ?? estacaKm,
-        latitude: overrides.latitude ?? latitude,
-        longitude: overrides.longitude ?? longitude,
-        data: overrides.data ?? data,
-        hora: overrides.hora ?? hora,
-      });
-      setFotoDataUrl(stamped.dataUrl);
-      setFotoTamanhoKb(stamped.sizeKb);
-    } catch {
-      // Keep existing photo if re-stamping fails
-    }
-  };
-
-  const applyObraFields = (
-    obra: ObraRecord | null,
-    hint: string | null,
-    currentKmNum: number | null = null
-  ) => {
+  const applyObraToHeader = (obra: ObraRecord | null) => {
     if (!obra) {
       setObraId('');
-      setNomeObra('');
-      setLote('');
-      setAutoLoteMatch(null);
-      setFiscalResponsavel('');
+      setRodovia(
+        matchedSegment?.segment.rodovia &&
+          matchedSegment.segment.rodovia !== 'Rodovia não informada'
+          ? matchedSegment.segment.rodovia
+          : ''
+      );
       setTrecho('');
-      setObraMatchHint(null);
+      setLoteBase('');
+      setTrechoSreBase(matchedSegment?.segment.sreCode || '');
+      setFiscalResponsavel('');
       return;
     }
-    const matchedByKm =
-      currentKmNum !== null && Number.isFinite(currentKmNum)
-        ? resolveLoteByKm(obra, currentKmNum)
-        : null;
     setObraId(obra.id);
-    setNomeObra(obra.nome);
-    setLote(matchedByKm || obra.lote);
-    setAutoLoteMatch(matchedByKm);
-    setFiscalResponsavel(obra.fiscalResponsavel);
+    setRodovia(obra.rodovia || '');
     setTrecho(obra.trecho || '');
-    if (obra.rodovia) setRodovia(obra.rodovia);
-    if (obra.sreReferencias && !trechoSre) {
-      const firstSre = obra.sreReferencias.split(/[,;\n]+/)[0]?.trim();
-      if (firstSre) setTrechoSre(firstSre);
-    }
-    setObraMatchHint(hint);
+    setLoteBase(obra.lote || '');
+    setFiscalResponsavel(obra.fiscalResponsavel || '');
+    const firstSre = obra.sreReferencias
+      ? obra.sreReferencias.split(/[,;\n]+/)[0]?.trim() || ''
+      : '';
+    setTrechoSreBase(firstSre || matchedSegment?.segment.sreCode || '');
   };
 
-  const runKmCalculationForObra = (
-    targetObra: ObraRecord | null,
-    latNum: number,
-    lngNum: number
-  ): { kmRes: CalculatedKmResult; resolvedLote: string; matchedRangeLote: string | null } | null => {
-    const { segments: targetSegs, missingObraGeom } = resolveTargetSegmentsForObra(
-      targetObra,
-      segments
-    );
-
-    if (missingObraGeom && targetObra) {
-      setKmDiagnostics(null);
-      setKmDiagWarning(
-        `A Obra "${targetObra.nome}" não possui arquivo (.kmz/.geojson) ou código SRE vinculado. Vincule o traçado no cadastro da Obra para calcular o Km.`
-      );
-      return null;
-    }
-
-    if (targetSegs.length === 0) {
-      setKmDiagnostics(null);
-      setKmDiagWarning(
-        'Nenhuma geometria disponível. Carregue uma malha no Mapa ou vincule um arquivo na Obra.'
-      );
-      return null;
-    }
-
-    const kmRes = calculateObraProportionalKm(targetObra, latNum, lngNum, targetSegs);
-
-    if (!kmRes) {
-      setKmDiagnostics(null);
-      setAutoLoteMatch(null);
-      setKmDiagWarning('Não foi possível projetar as coordenadas sobre o traçado da Obra.');
-      return null;
-    }
-
-    const matchedLote = resolveLoteByKm(targetObra, kmRes.totalKm);
-    const resolvedLote = matchedLote || targetObra?.lote || '';
-    if (matchedLote) {
-      setLote(matchedLote);
-      setAutoLoteMatch(matchedLote);
-    } else {
-      setAutoLoteMatch(null);
-      if (targetObra) {
-        setLote(targetObra.lote);
-      }
-    }
-
-    setKmDiagWarning(null);
-    setKmDiagnostics(kmRes);
-    setEstacaKm(kmRes.formattedKm);
-    if (kmRes.sreCode) setTrechoSre(kmRes.sreCode);
-    if (kmRes.rodovia && kmRes.rodovia !== 'Rodovia não informada' && !targetObra?.rodovia) {
-      setRodovia(kmRes.rodovia);
-    }
-    return { kmRes, resolvedLote, matchedRangeLote: matchedLote };
+  const loadExistingReport = (report: VistoriaReport) => {
+    rawPhotoCacheRef.current.clear();
+    setReportId(report.id);
+    setCreatedAt(report.createdAt || Date.now());
+    setIsExistingReport(true);
+    setTitulo(report.titulo || buildSuggestedTitle(report.data));
+    setDataVistoria(report.data || getTodayDateString());
+    setObraId(report.obraId || '');
+    setRodovia(report.rodovia || '');
+    setTrecho(report.trecho || '');
+    setLoteBase(report.lote || '');
+    setTrechoSreBase(report.trechoSre || '');
+    setFiscalResponsavel(report.fiscalResponsavel || '');
+    setItens(report.itens || []);
+    setLastSavedAt(null);
+    setFeedback({
+      type: 'info',
+      text: `Editando "${report.titulo}" (${report.itens.length} ${
+        report.itens.length === 1 ? 'ponto' : 'pontos'
+      }). Adicione mais fotos ou edite os itens abaixo.`,
+    });
   };
 
-  // Sync GPS coordinates from Map when updated
+  const startFreshReport = () => {
+    rawPhotoCacheRef.current.clear();
+    onClearEditingVistoria();
+    const today = getTodayDateString();
+    setReportId(generateId());
+    setCreatedAt(Date.now());
+    setIsExistingReport(false);
+    setTitulo(buildSuggestedTitle(today));
+    setDataVistoria(today);
+    setItens([]);
+    setLastSavedAt(null);
+    setFeedback(null);
+
+    const defaultObra =
+      (activeObraId ? obras.find((o) => o.id === activeObraId) : null) ||
+      (gpsPosition
+        ? findMatchingObra(obras, activeObraId, gpsPosition.lat, gpsPosition.lng, segments, 500)
+            ?.obra || null
+        : null) ||
+      obras[0] ||
+      null;
+    applyObraToHeader(defaultObra);
+  };
+
+  // Load requested existing report when user clicks "+ Adicionar mais fotos nesta vistoria" from Registros
   useEffect(() => {
-    if (gpsPosition) {
-      setLatitude(gpsPosition.lat.toFixed(6));
-      setLongitude(gpsPosition.lng.toFixed(6));
-    }
-  }, [gpsPosition]);
-
-  // Sync SRE segment from Map without overriding Obra's configured rodovia
-  useEffect(() => {
-    if (matchedSegment) {
-      setTrechoSre(matchedSegment.segment.sreCode);
-      const currentObra =
-        (obraId ? obras.find((o) => o.id === obraId) : null) ||
-        (activeObraId ? obras.find((o) => o.id === activeObraId) : null);
-      if (
-        !currentObra?.rodovia &&
-        matchedSegment.segment.rodovia !== 'Rodovia não informada'
-      ) {
-        setRodovia(matchedSegment.segment.rodovia);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchedSegment]);
-
-  const prevActiveObraIdRef = useRef<string | null>(activeObraId);
-
-  // Priority: Active Obra in top bar (or GPS-detected Obra when no Active Obra is selected),
-  // and immediately recalculate Km & Lote when coordinates are available
-  useEffect(() => {
-    const activeObraChanged = prevActiveObraIdRef.current !== activeObraId;
-    if (activeObraChanged) {
-      prevActiveObraIdRef.current = activeObraId;
-      setManualObraOverride(false);
-      setManualKmOverride(false);
-      setManualLoteOverride(false);
-    }
-
-    if (isProcessingPhotoRef.current) return;
-    if (obras.length === 0) return;
-
-    const latNum = latitude.trim() !== '' ? Number(latitude.replace(',', '.')) : null;
-    const lngNum = longitude.trim() !== '' ? Number(longitude.replace(',', '.')) : null;
-    const validLat = latNum !== null && Number.isFinite(latNum) ? latNum : null;
-    const validLng = lngNum !== null && Number.isFinite(lngNum) ? lngNum : null;
-    const currentKmNum = parseKmValueInput(estacaKm);
-
-    let resolvedObra: ObraRecord | null = null;
-    if (!activeObraChanged && manualObraOverride) {
-      resolvedObra = obraId ? obras.find((o) => o.id === obraId) || null : null;
-    } else {
-      const match = findMatchingObra(obras, activeObraId, validLat, validLng, segments, 500);
-      if (match) {
-        resolvedObra = match.obra;
-        const hint =
-          match.source === 'gps' && typeof match.distanceMeters === 'number'
-            ? `Obra detectada pelo GPS (${Math.round(match.distanceMeters)} m do traçado)`
-            : typeof match.distanceMeters === 'number'
-            ? `Obra Ativa (${Math.round(match.distanceMeters)} m do traçado)`
-            : 'Preenchida pela Obra Ativa selecionada';
-        applyObraFields(match.obra, hint, currentKmNum);
-      } else if (!activeObraChanged && obraId && obras.some((o) => o.id === obraId)) {
-        resolvedObra = obras.find((o) => o.id === obraId) || null;
-      } else {
-        applyObraFields(null, null);
-      }
-    }
-
-    if ((activeObraChanged || !manualKmOverride) && validLat !== null && validLng !== null) {
-      runKmCalculationForObra(resolvedObra, validLat, validLng);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [obras, activeObraId, gpsPosition, segments, manualObraOverride]);
-
-  // Reactive guarantee: whenever Obra, calculated/manual Km, or override flags change,
-  // Lote Identificado always evaluates Divisão de Lotes por Km first (overriding Obra static Lote)
-  useEffect(() => {
-    if (manualLoteOverride) return;
-    const activeOrSelectedObra =
-      (obraId ? obras.find((o) => o.id === obraId) : null) ||
-      (activeObraId ? obras.find((o) => o.id === activeObraId) : null);
-    if (!activeOrSelectedObra) {
-      setAutoLoteMatch(null);
-      return;
-    }
-
-    const currentKmNum = manualKmOverride
-      ? parseKmValueInput(estacaKm)
-      : (kmDiagnostics?.totalKm ?? parseKmValueInput(estacaKm));
-
-    if (currentKmNum !== null && Number.isFinite(currentKmNum)) {
-      const matched = resolveLoteByKm(activeOrSelectedObra, currentKmNum);
-      if (matched) {
-        setLote(matched);
-        setAutoLoteMatch(matched);
+    if (editingVistoriaId) {
+      const target = vistorias.find((v) => v.id === editingVistoriaId);
+      if (target) {
+        loadExistingReport(target);
         return;
       }
     }
+    // Otherwise initialize default Obra on first mount if empty
+    if (!isExistingReport && !obraId && obras.length > 0) {
+      const defaultObra =
+        (activeObraId ? obras.find((o) => o.id === activeObraId) : null) || obras[0] || null;
+      applyObraToHeader(defaultObra);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingVistoriaId]);
 
-    setAutoLoteMatch(null);
-    setLote(activeOrSelectedObra.lote);
-  }, [obras, obraId, activeObraId, estacaKm, kmDiagnostics, manualKmOverride, manualLoteOverride]);
-
-  // Re-stamp technical footer whenever user edits metadata after taking/selecting a photo
+  // Sync activeObraId if user hasn't added items yet and isn't editing an existing report
   useEffect(() => {
-    if (!rawFotoDataUrl || isProcessingPhotoRef.current) return;
-    let cancelled = false;
-
-    async function stamp() {
-      if (!rawFotoDataUrl) return;
-      const activeOrSelectedObra =
-        (obraId ? obras.find((o) => o.id === obraId) : null) ||
-        (activeObraId ? obras.find((o) => o.id === activeObraId) : null);
-      const kmDecimal = manualKmOverride
-        ? parseKmValueInput(estacaKm)
-        : (kmDiagnostics?.totalKm ?? parseKmValueInput(estacaKm));
-      const { effectiveLote: loteFinal } = resolveEffectiveLoteForObra(
-        activeOrSelectedObra,
-        kmDecimal,
-        lote,
-        !manualLoteOverride
-      );
-
-      try {
-        const stamped = await applyTechnicalFooterToDataUrl(rawFotoDataUrl, {
-          nomeObra,
-          lote: loteFinal,
-          rodovia,
-          trecho,
-          estacaKm,
-          latitude,
-          longitude,
-          data,
-          hora,
-        });
-        if (!cancelled) {
-          setFotoDataUrl(stamped.dataUrl);
-          setFotoTamanhoKb(stamped.sizeKb);
-        }
-      } catch {
-        // Keep previous stamped photo if canvas fails
+    if (editingVistoriaId || isExistingReport || itens.length > 0) return;
+    if (activeObraId) {
+      const found = obras.find((o) => o.id === activeObraId);
+      if (found && found.id !== obraId) {
+        applyObraToHeader(found);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeObraId, obras]);
 
-    const timer = setTimeout(stamp, 140);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
+  const buildReportSnapshot = (nextItens: VistoriaPonto[]): VistoriaReport => {
+    const resolvedObra = selectedObra;
+    const cleanTitle = titulo.trim() || buildSuggestedTitle(dataVistoria);
+    const firstSre =
+      trechoSreBase.trim() ||
+      nextItens.find((i) => i.trechoSre && i.trechoSre !== 'Não informado')?.trechoSre ||
+      'Não informado';
+
+    return {
+      id: reportId,
+      titulo: cleanTitle,
+      data: dataVistoria || getTodayDateString(),
+      obraId: resolvedObra?.id || obraId || undefined,
+      nomeObra: resolvedObra?.nome || undefined,
+      rodovia: rodovia.trim() || resolvedObra?.rodovia || undefined,
+      trecho: trecho.trim() || resolvedObra?.trecho || undefined,
+      lote: loteBase.trim() || resolvedObra?.lote || undefined,
+      trechoSre: firstSre,
+      fiscalResponsavel: fiscalResponsavel.trim() || resolvedObra?.fiscalResponsavel || undefined,
+      itens: nextItens,
+      createdAt,
+      updatedAt: Date.now(),
     };
-  }, [
-    rawFotoDataUrl,
-    nomeObra,
-    lote,
-    rodovia,
-    trecho,
-    estacaKm,
-    latitude,
-    longitude,
-    data,
-    hora,
-    obraId,
-    activeObraId,
-    obras,
-    kmDiagnostics,
-    manualKmOverride,
-    manualLoteOverride,
-  ]);
-
-  // Persist quick draft SRE/Estaca in localStorage
-  useEffect(() => {
-    saveDraftMeta({ trechoSre, estacaKm });
-  }, [trechoSre, estacaKm]);
-
-  const handleSelectObraDropdown = (selectedId: string) => {
-    setManualObraOverride(true);
-    setManualKmOverride(false);
-    setManualLoteOverride(false);
-    const latNum = latitude.trim() !== '' ? Number(latitude.replace(',', '.')) : null;
-    const lngNum = longitude.trim() !== '' ? Number(longitude.replace(',', '.')) : null;
-    const hasValidCoords =
-      latNum !== null && lngNum !== null && Number.isFinite(latNum) && Number.isFinite(lngNum);
-
-    if (!selectedId) {
-      applyObraFields(null, null);
-      if (hasValidCoords) {
-        const calc = runKmCalculationForObra(null, latNum as number, lngNum as number);
-        if (calc && rawFotoDataUrl) {
-          void restampExistingPhoto({
-            nomeObra: '',
-            lote: '',
-            trecho: '',
-            estacaKm: calc.kmRes.formattedKm,
-            rodovia:
-              calc.kmRes.rodovia && calc.kmRes.rodovia !== 'Rodovia não informada'
-                ? calc.kmRes.rodovia
-                : rodovia,
-          });
-        }
-      } else {
-        setKmDiagnostics(null);
-        setKmDiagWarning(null);
-      }
-      return;
-    }
-
-    const found = obras.find((o) => o.id === selectedId) || null;
-    const currentKmNum = parseKmValueInput(estacaKm);
-    applyObraFields(found, found ? 'Selecionada manualmente' : null, currentKmNum);
-
-    // Recalculate Km & Lote immediately using ONLY this Obra's geometry, Km Inicial de Referência & direction
-    if (found && hasValidCoords) {
-      const calc = runKmCalculationForObra(found, latNum as number, lngNum as number);
-      if (calc && rawFotoDataUrl) {
-        void restampExistingPhoto({
-          nomeObra: found.nome,
-          lote: calc.resolvedLote,
-          rodovia: found.rodovia || calc.kmRes.rodovia || rodovia,
-          trecho: found.trecho || '',
-          estacaKm: calc.kmRes.formattedKm,
-        });
-      }
-    }
   };
 
-  const handleRecalculateKmFromCoords = () => {
-    setManualKmOverride(false);
-    setManualLoteOverride(false);
-    const latNum = latitude.trim() !== '' ? Number(latitude.replace(',', '.')) : null;
-    const lngNum = longitude.trim() !== '' ? Number(longitude.replace(',', '.')) : null;
-    if (latNum === null || lngNum === null || !Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
+  const persistSnapshot = async (nextItens: VistoriaPonto[], silent = false) => {
+    const snapshot = buildReportSnapshot(nextItens);
+    await onSaveVistoria(snapshot);
+    setIsExistingReport(true);
+    setLastSavedAt(getCurrentTimeString());
+    if (!silent) {
       setFeedback({
-        type: 'error',
-        text: 'Informe Latitude e Longitude válidas (ou anexe uma foto com GPS) para recalcular o Km.',
-      });
-      return;
-    }
-
-    // Priority: manually chosen Obra in form -> Active Obra from top bar -> current Obra -> GPS detected Obra
-    let targetObra: ObraRecord | null = null;
-    if (manualObraOverride) {
-      targetObra = obraId ? obras.find((o) => o.id === obraId) || null : null;
-    } else if (activeObraId) {
-      targetObra = obras.find((o) => o.id === activeObraId) || null;
-    } else if (obraId) {
-      targetObra = obras.find((o) => o.id === obraId) || null;
-    } else {
-      targetObra =
-        findMatchingObra(obras, null, latNum, lngNum, segments, 500)?.obra || null;
-    }
-
-    const res = runKmCalculationForObra(targetObra, latNum, lngNum);
-    if (!res) {
-      if (targetObra && targetObra.id !== obraId) {
-        applyObraFields(
-          targetObra,
-          targetObra.id === activeObraId ? 'Preenchida pela Obra Ativa selecionada' : 'Obra vinculada',
-          parseKmValueInput(estacaKm)
-        );
-      }
-      setFeedback({
-        type: 'error',
-        text: targetObra
-          ? `A Obra "${targetObra.nome}" não possui traçado (.kmz/.geojson) ou SRE vinculado para calcular o Km.`
-          : 'Carregue uma malha (.kmz/.kml/.geojson) no Mapa ou na Obra para calcular o Km.',
-      });
-      return;
-    }
-
-    if (targetObra && targetObra.id !== obraId) {
-      applyObraFields(
-        targetObra,
-        targetObra.id === activeObraId ? 'Preenchida pela Obra Ativa selecionada' : 'Obra vinculada',
-        res.kmRes.totalKm
-      );
-    }
-
-    // Immediately re-stamp photo footer with the recalculated Km and resolved Lote (e.g. Lote 2)
-    if (rawFotoDataUrl) {
-      const nextNomeObra = targetObra ? targetObra.nome : nomeObra;
-      const nextRodovia =
-        targetObra?.rodovia ||
-        (res.kmRes.rodovia && res.kmRes.rodovia !== 'Rodovia não informada'
-          ? res.kmRes.rodovia
-          : rodovia);
-      void restampExistingPhoto({
-        nomeObra: nextNomeObra,
-        lote: res.resolvedLote,
-        rodovia: nextRodovia,
-        trecho: targetObra ? targetObra.trecho || '' : trecho,
-        estacaKm: res.kmRes.formattedKm,
+        type: 'success',
+        text: `Vistoria "${snapshot.titulo}" salva no IndexedDB com ${nextItens.length} ${
+          nextItens.length === 1 ? 'ocorrência' : 'ocorrências'
+        }.`,
       });
     }
-
-    setFeedback(null);
-  };
-
-  const handleRefreshGps = () => {
-    if (!navigator.geolocation) {
-      setFeedback({
-        type: 'error',
-        text: 'GPS indisponível neste dispositivo. Digite as coordenadas manualmente.',
-      });
-      return;
-    }
-
-    setIsUpdatingGps(true);
-    setFeedback(null);
-
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const nextPos: GpsPosition = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-          timestamp: Date.now(),
-        };
-        const nextLatStr = nextPos.lat.toFixed(6);
-        const nextLngStr = nextPos.lng.toFixed(6);
-        const nextData = getTodayDateString();
-        const nextHora = getCurrentTimeString();
-
-        onUpdatePosition(nextPos);
-        setLatitude(nextLatStr);
-        setLongitude(nextLngStr);
-        setData(nextData);
-        setHora(nextHora);
-        setManualObraOverride(false);
-        setManualKmOverride(false);
-        setManualLoteOverride(false);
-
-        const match = findMatchingObra(
-          obras,
-          activeObraId,
-          nextPos.lat,
-          nextPos.lng,
-          segments,
-          500
-        );
-        const resolvedObra = match?.obra || null;
-        const calc = runKmCalculationForObra(resolvedObra, nextPos.lat, nextPos.lng);
-
-        if (match) {
-          applyObraFields(
-            match.obra,
-            match.source === 'gps' && typeof match.distanceMeters === 'number'
-              ? `Obra detectada pelo GPS (${Math.round(match.distanceMeters)} m do traçado)`
-              : typeof match.distanceMeters === 'number'
-              ? `Obra Ativa (${Math.round(match.distanceMeters)} m do traçado)`
-              : 'Preenchida pela Obra Ativa selecionada',
-            calc?.kmRes.totalKm ?? null
-          );
-        }
-
-        if (rawFotoDataUrl) {
-          void restampExistingPhoto({
-            nomeObra: resolvedObra?.nome || nomeObra,
-            lote: calc ? calc.resolvedLote : resolvedObra?.lote || lote,
-            rodovia:
-              resolvedObra?.rodovia ||
-              (calc?.kmRes.rodovia && calc.kmRes.rodovia !== 'Rodovia não informada'
-                ? calc.kmRes.rodovia
-                : rodovia),
-            trecho: resolvedObra ? resolvedObra.trecho || '' : trecho,
-            estacaKm: calc ? calc.kmRes.formattedKm : estacaKm,
-            latitude: nextLatStr,
-            longitude: nextLngStr,
-            data: nextData,
-            hora: nextHora,
-          });
-        }
-
-        setIsUpdatingGps(false);
-      },
-      () => {
-        setIsUpdatingGps(false);
-        setFeedback({
-          type: 'error',
-          text: 'Não foi possível capturar o GPS agora. Verifique as permissões ou edite manualmente.',
-        });
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-    );
+    return snapshot;
   };
 
   /**
-   * Photo pipeline (camera or gallery):
-   * 1. Extract EXIF GPS & original date/time via exifr
-   * 2. Fall back to device GPS if photo lacks EXIF GPS
-   * 3. Identify Obra within 500m (or Active Obra)
-   * 4. Project coordinates onto .kmz/.kml/.geojson trace via Turf (nearestPointOnLine + lineSlice) to compute Km XX+XXX and automatic Lote
-   * 5. Compress image and stamp technical footer ONLY AFTER all values are filled
+   * Processes one or multiple photos sequentially (Safari/iOS safe), extracting EXIF GPS/Date,
+   * calculating Km/Estaca & Lote automatically, compressing to max 1600px JPEG 0.80,
+   * stamping the technical footer, appending to the running list, and auto-saving to IndexedDB.
    */
-  const handlePhotoChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleAddPhotosFiles = async (e: ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
 
-    isProcessingPhotoRef.current = true;
-    setIsCompressingPhoto(true);
+    const files = Array.from(fileList);
+    e.target.value = '';
+
     setFeedback(null);
+    const total = files.length;
+    setBatchProgress({
+      current: 1,
+      total,
+      stage: `Preparando ${total} ${total === 1 ? 'foto' : 'fotos'}...`,
+    });
+
+    // Resolve live GPS once as fallback for photos without EXIF GPS
+    let fallbackGps: GpsPosition | null = gpsPosition;
+    const targetSegs = resolveTargetSegmentsForObra(selectedObra, segments);
+    const newlyAdded: VistoriaPonto[] = [];
+    let failedCount = 0;
 
     try {
-      // 1. Read EXIF metadata from photo file
-      const exif = await readPhotoExif(file);
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        setBatchProgress({
+          current: i + 1,
+          total,
+          stage: `Processando foto ${i + 1} de ${total} (EXIF, Km e compressão 1600px)...`,
+        });
 
-      // 2. Resolve coordinates (EXIF first -> existing/device GPS fallback)
-      let resolvedLat: number | null = exif.latitude;
-      let resolvedLng: number | null = exif.longitude;
-      let gpsOriginLabel = '';
+        try {
+          const exif = await readPhotoExif(file);
 
-      if (exif.hasGps && resolvedLat !== null && resolvedLng !== null) {
-        gpsOriginLabel = 'GPS extraído dos metadados EXIF da foto';
-      } else {
-        const existingLat = latitude.trim() !== '' ? Number(latitude.replace(',', '.')) : null;
-        const existingLng = longitude.trim() !== '' ? Number(longitude.replace(',', '.')) : null;
+          let resolvedLat: number | null = null;
+          let resolvedLng: number | null = null;
+          let gpsOrigem = 'Sem GPS';
 
-        if (
-          existingLat !== null &&
-          existingLng !== null &&
-          Number.isFinite(existingLat) &&
-          Number.isFinite(existingLng)
-        ) {
-          resolvedLat = existingLat;
-          resolvedLng = existingLng;
-          gpsOriginLabel = 'Foto sem EXIF · usado GPS atual do aparelho';
-        } else if (gpsPosition) {
-          resolvedLat = gpsPosition.lat;
-          resolvedLng = gpsPosition.lng;
-          gpsOriginLabel = 'Foto sem EXIF · usado último GPS do mapa';
-        } else {
-          const freshPos = await getCurrentPositionPromise(6000);
-          if (freshPos) {
-            resolvedLat = freshPos.lat;
-            resolvedLng = freshPos.lng;
-            onUpdatePosition(freshPos);
-            gpsOriginLabel = 'Foto sem EXIF · capturado GPS atual do aparelho';
+          if (exif.hasGps && exif.latitude !== null && exif.longitude !== null) {
+            resolvedLat = exif.latitude;
+            resolvedLng = exif.longitude;
+            gpsOrigem = 'GPS da foto (EXIF)';
           } else {
-            gpsOriginLabel = 'Foto sem EXIF e sinal GPS indisponível';
-          }
-        }
-      }
-
-      // 3. Resolve Date & Time (EXIF capture date/time first -> current form/device fallback)
-      const nextData = exif.hasDate && exif.data ? exif.data : data || getTodayDateString();
-      const nextHora = exif.hasDate && exif.hora ? exif.hora : hora || getCurrentTimeString();
-      const nextLatStr = resolvedLat !== null ? resolvedLat.toFixed(6) : '';
-      const nextLngStr = resolvedLng !== null ? resolvedLng.toFixed(6) : '';
-
-      // 4. Resolve Obra with strict Active Obra priority (manual form override > Active Obra > GPS 500m)
-      let resolvedObra: ObraRecord | null = null;
-      let nextObraId = obraId;
-      let nextNomeObra = nomeObra;
-      let nextLote = lote;
-      let nextFiscal = fiscalResponsavel;
-      let nextRodovia = rodovia;
-      let nextTrecho = trecho;
-      let nextTrechoSre = trechoSre;
-
-      if (manualObraOverride) {
-        resolvedObra = obraId ? obras.find((o) => o.id === obraId) || null : null;
-      } else if (obras.length > 0) {
-        const match = findMatchingObra(
-          obras,
-          activeObraId,
-          resolvedLat,
-          resolvedLng,
-          segments,
-          500
-        );
-        if (match) {
-          resolvedObra = match.obra;
-          nextObraId = match.obra.id;
-          nextNomeObra = match.obra.nome;
-          nextLote = match.obra.lote;
-          nextFiscal = match.obra.fiscalResponsavel;
-          nextTrecho = match.obra.trecho || '';
-          if (match.obra.rodovia) nextRodovia = match.obra.rodovia;
-          if (match.obra.sreReferencias && !nextTrechoSre) {
-            nextTrechoSre = match.obra.sreReferencias.split(/[,;\n]+/)[0]?.trim() || nextTrechoSre;
-          }
-          setObraMatchHint(
-            match.source === 'gps' && typeof match.distanceMeters === 'number'
-              ? `Obra detectada pelo GPS (${Math.round(match.distanceMeters)} m do traçado)`
-              : typeof match.distanceMeters === 'number'
-              ? `Obra Ativa (${Math.round(match.distanceMeters)} m do traçado)`
-              : 'Preenchida pela Obra Ativa selecionada'
-          );
-        } else if (obraId) {
-          resolvedObra = obras.find((o) => o.id === obraId) || null;
-        }
-      }
-
-      // 5. Calculate Km exclusively on the resolved Obra's geometry, honoring inverterEstaqueamento & kmInicialReferencia
-      let nextEstacaKm = estacaKm;
-      let nextKmDiagnostics: CalculatedKmResult | null = null;
-      let nextKmWarning: string | null = null;
-      let nextAutoLoteMatch: string | null = null;
-
-      if (resolvedLat !== null && resolvedLng !== null) {
-        const { segments: targetSegs, missingObraGeom } = resolveTargetSegmentsForObra(
-          resolvedObra,
-          segments
-        );
-        if (missingObraGeom && resolvedObra) {
-          nextKmWarning = `A Obra "${resolvedObra.nome}" não possui arquivo (.kmz/.geojson) ou código SRE vinculado. Vincule o traçado no cadastro da Obra para calcular o Km.`;
-        } else if (targetSegs.length > 0) {
-          const kmRes = calculateObraProportionalKm(
-            resolvedObra,
-            resolvedLat,
-            resolvedLng,
-            targetSegs
-          );
-          if (kmRes) {
-            nextEstacaKm = kmRes.formattedKm;
-            nextKmDiagnostics = kmRes;
-            if (kmRes.sreCode) nextTrechoSre = kmRes.sreCode;
-            if (!nextRodovia && kmRes.rodovia && kmRes.rodovia !== 'Rodovia não informada') {
-              nextRodovia = kmRes.rodovia;
+            if (!fallbackGps) {
+              fallbackGps = await getCurrentPositionPromise(5000);
+              if (fallbackGps) onUpdatePosition(fallbackGps);
             }
-            const matchedLote = resolveLoteByKm(resolvedObra, kmRes.totalKm);
-            if (matchedLote) {
-              nextLote = matchedLote;
-              nextAutoLoteMatch = matchedLote;
+            if (fallbackGps) {
+              resolvedLat = fallbackGps.lat;
+              resolvedLng = fallbackGps.lng;
+              gpsOrigem = 'GPS atual do aparelho';
             }
           }
+
+          const itemData = exif.hasDate && exif.data ? exif.data : dataVistoria || getTodayDateString();
+          const itemHora = exif.hasDate && exif.hora ? exif.hora : getCurrentTimeString();
+
+          let itemKm = '';
+          let itemSre = trechoSreBase.trim() || 'Não informado';
+          let itemLote = loteBase.trim() || selectedObra?.lote || '';
+          const itemRodovia = rodovia.trim() || selectedObra?.rodovia || '';
+          const itemTrecho = trecho.trim() || selectedObra?.trecho || '';
+
+          if (resolvedLat !== null && resolvedLng !== null && targetSegs.length > 0) {
+            const kmRes = calculateObraProportionalKm(
+              selectedObra,
+              resolvedLat,
+              resolvedLng,
+              targetSegs
+            );
+            if (kmRes) {
+              itemKm = kmRes.formattedKm;
+              if (kmRes.sreCode) itemSre = kmRes.sreCode;
+              const matchedLote = resolveLoteByKm(selectedObra, kmRes.totalKm);
+              if (matchedLote) itemLote = matchedLote;
+            }
+          }
+
+          const compressed = await compressImageFile(
+            file,
+            PHOTO_MAX_DIMENSION_PX,
+            PHOTO_JPEG_QUALITY
+          );
+          const stamped = await applyTechnicalFooterToDataUrl(
+            compressed.dataUrl,
+            {
+              nomeObra: selectedObra?.nome || titulo.trim(),
+              lote: itemLote,
+              rodovia: itemRodovia,
+              trecho: itemTrecho,
+              estacaKm: itemKm,
+              latitude: resolvedLat !== null ? resolvedLat.toFixed(6) : '',
+              longitude: resolvedLng !== null ? resolvedLng.toFixed(6) : '',
+              data: itemData,
+              hora: itemHora,
+            },
+            PHOTO_JPEG_QUALITY,
+            PHOTO_MAX_DIMENSION_PX
+          );
+
+          const pointId = generateId();
+          // Keep unstamped base in session cache only for reasonable batches (<= 40) to preserve iOS RAM
+          if (rawPhotoCacheRef.current.size < 40) {
+            rawPhotoCacheRef.current.set(pointId, compressed.dataUrl);
+          }
+
+          const pointBase: VistoriaPonto = {
+            id: pointId,
+            data: itemData,
+            hora: itemHora,
+            latitude: resolvedLat,
+            longitude: resolvedLng,
+            lote: itemLote || undefined,
+            trechoSre: itemSre,
+            estacaKm: itemKm,
+            categoria: 'Pavimento',
+            status: 'Conforme',
+            observacoes: '',
+            fotoDataUrl: stamped.dataUrl,
+            fotoTamanhoKb: stamped.sizeKb,
+            gpsOrigem,
+            createdAt: Date.now() + i,
+          };
+
+          const fotoArquivoNome = buildVistoriaPhotoFileName({
+            ...pointBase,
+            obraId: selectedObra?.id,
+            nomeObra: selectedObra?.nome,
+            rodovia: itemRodovia,
+            trecho: itemTrecho,
+          });
+
+          newlyAdded.push({
+            ...pointBase,
+            fotoArquivoNome,
+          });
+
+          // Update GPS on map with last EXIF coordinate
+          if (i === files.length - 1 && exif.hasGps && resolvedLat !== null && resolvedLng !== null) {
+            onUpdatePosition({
+              lat: resolvedLat,
+              lng: resolvedLng,
+              timestamp: Date.now(),
+            });
+          }
+
+          // Yield one tick between photos so Safari/iOS can GC canvas buffers smoothly
+          await new Promise((r) => setTimeout(r, 15));
+        } catch {
+          failedCount += 1;
         }
       }
 
-      // Fallback check: ensure kmDecimal (from kmDiagnostics or formatted Km) resolves loteFinal BEFORE drawing canvas
-      const kmDecimal = nextKmDiagnostics?.totalKm ?? parseKmValueInput(nextEstacaKm);
-      const { effectiveLote: loteFinal, matchedRangeLote: finalAutoLote } =
-        resolveEffectiveLoteForObra(resolvedObra, kmDecimal, nextLote, true);
-      nextLote = loteFinal;
-      nextAutoLoteMatch = finalAutoLote;
-
-      // 6. Compress photo & draw canvas footer ONLY AFTER kmFormatado (nextEstacaKm) and loteFinal (nextLote) are computed
-      const compressed = await compressImageFile(file, 1280, 0.8);
-      const stamped = await applyTechnicalFooterToDataUrl(compressed.dataUrl, {
-        nomeObra: nextNomeObra,
-        lote: loteFinal,
-        rodovia: nextRodovia,
-        trecho: nextTrecho,
-        estacaKm: nextEstacaKm,
-        latitude: nextLatStr,
-        longitude: nextLngStr,
-        data: nextData,
-        hora: nextHora,
-      });
-
-      // 7. Commit all resolved fields and stamped image atomically
-      setManualKmOverride(false);
-      setManualLoteOverride(false);
-      setData(nextData);
-      setHora(nextHora);
-      setLatitude(nextLatStr);
-      setLongitude(nextLngStr);
-      setObraId(nextObraId);
-      setNomeObra(nextNomeObra);
-      setLote(loteFinal);
-      setAutoLoteMatch(nextAutoLoteMatch);
-      setFiscalResponsavel(nextFiscal);
-      setRodovia(nextRodovia);
-      setTrecho(nextTrecho);
-      setTrechoSre(nextTrechoSre);
-      setEstacaKm(nextEstacaKm);
-      setKmDiagnostics(nextKmDiagnostics);
-      setKmDiagWarning(nextKmWarning);
-      setPhotoSourceHint(
-        exif.hasDate
-          ? `${gpsOriginLabel} · Data/hora original da foto`
-          : gpsOriginLabel
-      );
-      setRawFotoDataUrl(compressed.dataUrl);
-      setFotoDataUrl(stamped.dataUrl);
-      setFotoTamanhoKb(stamped.sizeKb);
-
-      isProcessingPhotoRef.current = false;
-      if (resolvedLat !== null && resolvedLng !== null && exif.hasGps) {
-        onUpdatePosition({
-          lat: resolvedLat,
-          lng: resolvedLng,
-          timestamp: Date.now(),
+      if (newlyAdded.length > 0) {
+        const nextItens = [...itens, ...newlyAdded];
+        setItens(nextItens);
+        await persistSnapshot(nextItens, true);
+        setFeedback({
+          type: 'success',
+          text: `${newlyAdded.length} ${
+            newlyAdded.length === 1 ? 'foto adicionada' : 'fotos adicionadas'
+          } e salvas automaticamente no IndexedDB${
+            failedCount > 0 ? ` (${failedCount} não pôde ser lida)` : ''
+          }.`,
+        });
+      } else if (failedCount > 0) {
+        setFeedback({
+          type: 'error',
+          text: 'Não foi possível processar a(s) imagem(ns) selecionada(s).',
         });
       }
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Erro ao processar a foto.',
-      });
     } finally {
-      isProcessingPhotoRef.current = false;
-      setIsCompressingPhoto(false);
-      e.target.value = '';
+      setBatchProgress(null);
     }
   };
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleAddPointWithoutPhoto = async () => {
     setFeedback(null);
+    let pos = gpsPosition;
+    if (!pos) {
+      pos = await getCurrentPositionPromise(5000);
+      if (pos) onUpdatePosition(pos);
+    }
 
-    const parsedLat = latitude.trim() !== '' ? Number(latitude.replace(',', '.')) : null;
-    const parsedLng = longitude.trim() !== '' ? Number(longitude.replace(',', '.')) : null;
+    const targetSegs = resolveTargetSegmentsForObra(selectedObra, segments);
+    let itemKm = '';
+    let itemSre = trechoSreBase.trim() || 'Não informado';
+    let itemLote = loteBase.trim() || selectedObra?.lote || '';
 
-    if (
-      (parsedLat !== null && Number.isNaN(parsedLat)) ||
-      (parsedLng !== null && Number.isNaN(parsedLng))
-    ) {
+    if (pos && targetSegs.length > 0) {
+      const kmRes = calculateObraProportionalKm(selectedObra, pos.lat, pos.lng, targetSegs);
+      if (kmRes) {
+        itemKm = kmRes.formattedKm;
+        if (kmRes.sreCode) itemSre = kmRes.sreCode;
+        const matchedLote = resolveLoteByKm(selectedObra, kmRes.totalKm);
+        if (matchedLote) itemLote = matchedLote;
+      }
+    }
+
+    const newPoint: VistoriaPonto = {
+      id: generateId(),
+      data: dataVistoria || getTodayDateString(),
+      hora: getCurrentTimeString(),
+      latitude: pos ? pos.lat : null,
+      longitude: pos ? pos.lng : null,
+      lote: itemLote || undefined,
+      trechoSre: itemSre,
+      estacaKm: itemKm,
+      categoria: 'Pavimento',
+      status: 'Conforme',
+      observacoes: '',
+      gpsOrigem: pos ? 'GPS atual do aparelho' : 'Sem GPS',
+      createdAt: Date.now(),
+    };
+
+    const nextItens = [...itens, newPoint];
+    setItens(nextItens);
+    await persistSnapshot(nextItens, true);
+  };
+
+  const updateItemField = <K extends keyof VistoriaPonto>(
+    itemId: string,
+    key: K,
+    value: VistoriaPonto[K]
+  ) => {
+    setItens((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        const updated = { ...item, [key]: value };
+        if (key === 'estacaKm' && selectedObra) {
+          const kmNum = parseKmValueInput(String(value || ''));
+          if (kmNum !== null) {
+            const matchedLote = resolveLoteByKm(selectedObra, kmNum);
+            if (matchedLote) updated.lote = matchedLote;
+          }
+        }
+        return updated;
+      })
+    );
+  };
+
+  const handleRestampItemPhoto = async (item: VistoriaPonto) => {
+    const rawBase = rawPhotoCacheRef.current.get(item.id);
+    if (!rawBase) return;
+    setRestampingItemId(item.id);
+    try {
+      const stamped = await applyTechnicalFooterToDataUrl(
+        rawBase,
+        {
+          nomeObra: selectedObra?.nome || titulo.trim(),
+          lote: item.lote || loteBase,
+          rodovia: rodovia || selectedObra?.rodovia,
+          trecho: trecho || selectedObra?.trecho,
+          estacaKm: item.estacaKm,
+          latitude: item.latitude !== null ? item.latitude.toFixed(6) : '',
+          longitude: item.longitude !== null ? item.longitude.toFixed(6) : '',
+          data: item.data,
+          hora: item.hora,
+        },
+        PHOTO_JPEG_QUALITY,
+        PHOTO_MAX_DIMENSION_PX
+      );
+      setItens((prev) =>
+        prev.map((p) =>
+          p.id === item.id
+            ? { ...p, fotoDataUrl: stamped.dataUrl, fotoTamanhoKb: stamped.sizeKb }
+            : p
+        )
+      );
+    } finally {
+      setRestampingItemId(null);
+    }
+  };
+
+  const handleRefreshItemGps = async (itemId: string) => {
+    const pos = await getCurrentPositionPromise(6000);
+    if (!pos) {
       setFeedback({
         type: 'error',
-        text: 'Latitude ou Longitude inválida. Use formato decimal (ex: -26.310500).',
+        text: 'Não foi possível capturar o GPS atual. Verifique a permissão de localização.',
+      });
+      return;
+    }
+    onUpdatePosition(pos);
+    const targetSegs = resolveTargetSegmentsForObra(selectedObra, segments);
+    let nextKm = '';
+    let nextSre = '';
+    let nextLote = '';
+    if (targetSegs.length > 0) {
+      const kmRes = calculateObraProportionalKm(selectedObra, pos.lat, pos.lng, targetSegs);
+      if (kmRes) {
+        nextKm = kmRes.formattedKm;
+        nextSre = kmRes.sreCode || '';
+        nextLote = resolveLoteByKm(selectedObra, kmRes.totalKm) || '';
+      }
+    }
+    setItens((prev) =>
+      prev.map((p) =>
+        p.id === itemId
+          ? {
+              ...p,
+              latitude: pos.lat,
+              longitude: pos.lng,
+              estacaKm: nextKm || p.estacaKm,
+              trechoSre: nextSre || p.trechoSre,
+              lote: nextLote || p.lote,
+              gpsOrigem: 'GPS atual do aparelho',
+            }
+          : p
+      )
+    );
+  };
+
+  const handleRemoveItem = async (itemId: string) => {
+    rawPhotoCacheRef.current.delete(itemId);
+    const nextItens = itens.filter((p) => p.id !== itemId);
+    setItens(nextItens);
+    if (isExistingReport) {
+      await persistSnapshot(nextItens, true);
+    }
+  };
+
+  const handleSortItemsByKm = () => {
+    setItens((prev) => sortVistoriasByKmAscending(prev));
+    setFeedback({
+      type: 'info',
+      text: 'Pontos ordenados em ordem crescente de quilometragem/estaqueamento.',
+    });
+  };
+
+  const handleSaveAndFinish = async (navigateAfter: boolean) => {
+    if (itens.length === 0) {
+      setFeedback({
+        type: 'error',
+        text: 'Adicione pelo menos 1 foto ou ponto antes de salvar a vistoria.',
       });
       return;
     }
 
     setIsSaving(true);
+    setFeedback(null);
     try {
-      const currentObra =
-        (obraId ? obras.find((o) => o.id === obraId) : null) ||
-        (activeObraId ? obras.find((o) => o.id === activeObraId) : null);
-      const effectiveKmNum = manualKmOverride
-        ? parseKmValueInput(estacaKm)
-        : (kmDiagnostics?.totalKm ?? parseKmValueInput(estacaKm));
-      const { effectiveLote } = resolveEffectiveLoteForObra(
-        currentObra,
-        effectiveKmNum,
-        lote.trim(),
-        !manualLoteOverride
-      );
-
-      let finalPhotoUrl = fotoDataUrl;
-      let finalPhotoKb = fotoTamanhoKb;
-      if (rawFotoDataUrl) {
-        const stamped = await applyTechnicalFooterToDataUrl(rawFotoDataUrl, {
-          nomeObra,
-          lote: effectiveLote,
-          rodovia,
-          trecho,
-          estacaKm,
-          latitude,
-          longitude,
-          data,
-          hora,
-        });
-        finalPhotoUrl = stamped.dataUrl;
-        finalPhotoKb = stamped.sizeKb;
+      const saved = await persistSnapshot(itens, false);
+      if (navigateAfter) {
+        onClearEditingVistoria();
+        onSavedNavigateToRecords(saved.id);
       }
-
-      const record: VistoriaRecord = {
-        id:
-          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        data: data || getTodayDateString(),
-        hora: hora || getCurrentTimeString(),
-        latitude: parsedLat,
-        longitude: parsedLng,
-        obraId: obraId || undefined,
-        nomeObra: nomeObra.trim() || undefined,
-        lote: effectiveLote.trim() || undefined,
-        fiscalResponsavel: fiscalResponsavel.trim() || undefined,
-        trechoSre: trechoSre.trim() || 'Não informado',
-        rodovia: rodovia.trim() || undefined,
-        trecho: trecho.trim() || undefined,
-        estacaKm: estacaKm.trim(),
-        categoria,
-        status,
-        observacoes: observacoes.trim(),
-        fotoDataUrl: finalPhotoUrl,
-        fotoTamanhoKb: finalPhotoKb,
-        createdAt: Date.now(),
-      };
-
-      await onSaveVistoria(record);
-
-      // Reset transient fields for rapid next field point capture
-      setEstacaKm('');
-      setManualKmOverride(false);
-      setManualLoteOverride(false);
-      setKmDiagnostics(null);
-      setKmDiagWarning(null);
-      setAutoLoteMatch(null);
-      setPhotoSourceHint(null);
-      setObservacoes('');
-      setRawFotoDataUrl(undefined);
-      setFotoDataUrl(undefined);
-      setFotoTamanhoKb(undefined);
-      setData(getTodayDateString());
-      setHora(getCurrentTimeString());
-
-      setFeedback({
-        type: 'success',
-        text: 'Vistoria salva offline com sucesso no aparelho.',
-      });
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Erro ao salvar vistoria localmente.',
+        text: err instanceof Error ? err.message : 'Erro ao salvar a vistoria no IndexedDB.',
       });
     } finally {
       setIsSaving(false);
     }
   };
 
+  const summaryCounts = useMemo(
+    () => ({
+      total: itens.length,
+      fotos: itens.filter((i) => Boolean(i.fotoDataUrl)).length,
+      conforme: itens.filter((i) => i.status === 'Conforme').length,
+      pendencia: itens.filter((i) => i.status === 'Pendência').length,
+      paralisado: itens.filter((i) => i.status === 'Paralisado').length,
+    }),
+    [itens]
+  );
+
   return (
-    <div className="h-full overflow-y-auto bg-slate-50 px-3 py-4 pb-24 sm:px-6 sm:py-6">
-      <div className="mx-auto max-w-5xl">
-        <div className="mb-4 flex flex-wrap items-end justify-between gap-2 border-b border-slate-200 pb-3">
+    <div className="h-full overflow-y-auto bg-slate-50 px-3 py-4 pb-28 sm:px-6 sm:py-6">
+      <div className="mx-auto max-w-4xl space-y-4">
+        {/* Top Bar: New or Resume Vistoria */}
+        <div className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h1 className="font-display text-xl font-bold tracking-tight text-slate-950 sm:text-2xl">
-              Nova Vistoria em Campo
+              {isExistingReport ? 'Vistoria em Andamento' : 'Nova Vistoria (Relatório Corrido)'}
             </h1>
-            <p className="mt-0.5 text-xs text-slate-600 sm:text-sm">
-              Leitura automática de GPS (EXIF da foto ou aparelho) + Km no traçado
+            <p className="mt-0.5 text-xs text-slate-600">
+              Selecione a obra uma única vez e adicione múltiplas fotos/ocorrências nesta mesma
+              vistoria.
+              {lastSavedAt ? (
+                <span className="ml-1.5 font-semibold text-emerald-800">
+                  · Salvo às {lastSavedAt}
+                </span>
+              ) : null}
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleRefreshGps}
-            disabled={isUpdatingGps}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-900 shadow-sm transition-colors hover:bg-slate-100 active:scale-[0.98] whitespace-nowrap"
-          >
-            {isUpdatingGps ? (
-              <Loader2 className="h-4 w-4 animate-spin text-amber-600" aria-hidden="true" />
-            ) : (
-              <Crosshair className="h-4 w-4 text-amber-600" aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-2">
+            {vistorias.length > 0 && (
+              <select
+                value={isExistingReport ? reportId : ''}
+                onChange={(e) => {
+                  const chosen = vistorias.find((v) => v.id === e.target.value);
+                  if (chosen) loadExistingReport(chosen);
+                }}
+                aria-label="Continuar vistoria salva"
+                className="min-h-[42px] max-w-[230px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900 focus:border-slate-950 focus:outline-none"
+              >
+                <option value="">Continuar vistoria salva...</option>
+                {vistorias.map((rep) => (
+                  <option key={rep.id} value={rep.id}>
+                    {formatDateBr(rep.data)} · {rep.titulo} ({rep.itens.length})
+                  </option>
+                ))}
+              </select>
             )}
-            <span>{isUpdatingGps ? 'Atualizando...' : 'Atualizar GPS & Hora'}</span>
-          </button>
+
+            <button
+              type="button"
+              onClick={startFreshReport}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900 hover:bg-slate-100 whitespace-nowrap"
+            >
+              <FilePlus2 className="h-4 w-4 text-amber-600" aria-hidden="true" />
+              <span>Nova Vistoria</span>
+            </button>
+          </div>
         </div>
 
+        {/* 1. Header Card: Obra + Título + Data (Defined ONCE for the whole Vistoria) */}
+        <section className="rounded-2xl border border-slate-300 bg-white p-4 shadow-sm">
+          <div className="mb-3 flex items-center gap-2 text-xs font-extrabold tracking-wide text-slate-800 uppercase">
+            <Building2 className="h-4 w-4 text-amber-600" aria-hidden="true" />
+            <span>1. Dados Gerais da Vistoria</span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+            <div className="sm:col-span-6">
+              <label
+                htmlFor="vistoria-obra"
+                className="mb-1 block text-xs font-bold text-slate-800"
+              >
+                Obra / Rodovia
+              </label>
+              <select
+                id="vistoria-obra"
+                value={obraId}
+                onChange={(e) => {
+                  const chosen = obras.find((o) => o.id === e.target.value) || null;
+                  applyObraToHeader(chosen);
+                }}
+                className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
+              >
+                <option value="">Sem obra vinculada (usar malha geral)</option>
+                {obras.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.rodovia ? `${o.rodovia} · ` : ''}
+                    {o.nome}
+                    {o.lote ? ` (${o.lote})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:col-span-4">
+              <label
+                htmlFor="vistoria-titulo"
+                className="mb-1 block text-xs font-bold text-slate-800"
+              >
+                Título da Vistoria
+              </label>
+              <input
+                id="vistoria-titulo"
+                type="text"
+                value={titulo}
+                onChange={(e) => setTitulo(e.target.value)}
+                placeholder="Ex: Vistoria Mensal - Out/2026"
+                className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 placeholder:text-slate-400 focus:border-slate-950 focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label
+                htmlFor="vistoria-data"
+                className="mb-1 block text-xs font-bold text-slate-800"
+              >
+                Data
+              </label>
+              <input
+                id="vistoria-data"
+                type="date"
+                value={dataVistoria}
+                onChange={(e) => setDataVistoria(e.target.value)}
+                className="font-mono-tabular min-h-[46px] w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {/* Auto-filled Rodovia, Trecho, SRE, Fiscal Strip */}
+          <div className="mt-3 grid grid-cols-1 gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 sm:grid-cols-4">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500">Rodovia</label>
+              <input
+                type="text"
+                value={rodovia}
+                onChange={(e) => setRodovia(e.target.value)}
+                placeholder="Ex: SC-156"
+                className="mt-0.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-950 focus:border-slate-950 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500">Trecho</label>
+              <input
+                type="text"
+                value={trecho}
+                onChange={(e) => setTrecho(e.target.value)}
+                placeholder="Ex: São Domingos / Galvão"
+                className="mt-0.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-950 focus:border-slate-950 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500">SRE / Lote</label>
+              <div className="mt-0.5 flex gap-1.5">
+                <input
+                  type="text"
+                  value={trechoSreBase}
+                  onChange={(e) => setTrechoSreBase(e.target.value)}
+                  placeholder="SRE"
+                  className="font-mono-tabular w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-950 focus:border-slate-950 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={loteBase}
+                  onChange={(e) => setLoteBase(e.target.value)}
+                  placeholder="Lote"
+                  className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-950 focus:border-slate-950 focus:outline-none"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500">
+                Fiscal Responsável
+              </label>
+              <input
+                type="text"
+                value={fiscalResponsavel}
+                onChange={(e) => setFiscalResponsavel(e.target.value)}
+                placeholder="Nome do fiscal"
+                className="mt-0.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-950 focus:border-slate-950 focus:outline-none"
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* 2. Multi-Photo & Sequential Capture Action Bar */}
+        <section className="rounded-2xl border-2 border-amber-500 bg-amber-50/70 p-4 shadow-sm">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <div className="text-sm font-extrabold text-slate-950">
+                2. Adicionar Fotos e Pontos nesta Vistoria
+              </div>
+              <p className="mt-0.5 text-xs text-slate-700">
+                Selecione várias fotos da galeria de uma só vez ou tire fotos em sequência. O Km,
+                carimbo técnico e compressão (1600px · JPEG 80%) são aplicados automaticamente.
+              </p>
+            </div>
+
+            <div className="font-mono-tabular shrink-0 text-xs font-bold text-slate-900">
+              {summaryCounts.total} {summaryCounts.total === 1 ? 'ponto' : 'pontos'} ·{' '}
+              {summaryCounts.fotos} {summaryCounts.fotos === 1 ? 'foto' : 'fotos'}
+            </div>
+          </div>
+
+          <input
+            ref={galleryMultiInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={handleAddPhotosFiles}
+            className="hidden"
+          />
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={handleAddPhotosFiles}
+            className="hidden"
+          />
+
+          <div className="mt-3 flex flex-wrap gap-2.5">
+            <button
+              type="button"
+              disabled={Boolean(batchProgress)}
+              onClick={() => galleryMultiInputRef.current?.click()}
+              className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-sm transition-colors hover:bg-amber-700 active:scale-[0.98] disabled:opacity-50 sm:flex-initial"
+            >
+              <ImagePlus className="h-5 w-5" aria-hidden="true" />
+              <span>+ Adicionar Foto / Ponto (Galeria)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={Boolean(batchProgress)}
+              onClick={() => cameraInputRef.current?.click()}
+              className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white shadow-sm transition-colors hover:bg-slate-800 active:scale-[0.98] disabled:opacity-50 sm:flex-initial"
+            >
+              <Camera className="h-5 w-5 text-amber-400" aria-hidden="true" />
+              <span>Câmera (Em Sequência)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={Boolean(batchProgress)}
+              onClick={handleAddPointWithoutPhoto}
+              className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border-2 border-slate-900 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-50"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Ponto sem Foto</span>
+            </button>
+          </div>
+
+          {batchProgress && (
+            <div className="mt-3 flex items-center gap-2.5 rounded-xl border border-amber-300 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-900">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-600" />
+              <div className="min-w-0 flex-1">
+                <div>{batchProgress.stage}</div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full bg-amber-600 transition-all"
+                    style={{
+                      width: `${Math.round((batchProgress.current / batchProgress.total) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Feedback Banner */}
         {feedback && (
           <div
-            role="status"
-            className={`mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 text-sm font-semibold ${
+            className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-semibold ${
               feedback.type === 'success'
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
-                : 'border-red-300 bg-red-50 text-red-950'
+                : feedback.type === 'error'
+                ? 'border-red-300 bg-red-50 text-red-950'
+                : 'border-blue-300 bg-blue-50 text-blue-950'
             }`}
           >
-            <div className="flex items-center gap-2">
-              {feedback.type === 'success' ? (
-                <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-700" aria-hidden="true" />
-              ) : (
-                <OctagonAlert className="h-5 w-5 shrink-0 text-red-700" aria-hidden="true" />
-              )}
-              <span>{feedback.text}</span>
-            </div>
-            {feedback.type === 'success' && (
-              <button
-                type="button"
-                onClick={onSavedNavigateToRecords}
-                className="min-h-[38px] rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-900 whitespace-nowrap"
-              >
-                Ver Registros
-              </button>
-            )}
+            <span>{feedback.text}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="rounded-lg p-1 hover:bg-black/5"
+              aria-label="Fechar aviso"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          {/* Left Column: Obra, Localização, Categoria & Status */}
-          <div className="space-y-5 lg:col-span-7">
-            {/* Section 1: Obra Vinculada */}
-            <section className="rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:p-5">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
-                  <Building2 className="h-4 w-4 text-amber-600" aria-hidden="true" />
-                  <span>1. Obra e Identificação</span>
-                </h2>
-                {obraMatchHint && (
-                  <span className="text-[11px] font-bold text-emerald-800">
-                    {obraMatchHint}
-                  </span>
-                )}
-              </div>
-
-              {obras.length > 0 && (
-                <div className="mb-3">
-                  <label
-                    htmlFor="vistoria-obra-select"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Selecionar Obra Cadastrada
-                  </label>
-                  <select
-                    id="vistoria-obra-select"
-                    value={obraId}
-                    onChange={(e) => handleSelectObraDropdown(e.target.value)}
-                    className="min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  >
-                    <option value="">Sem obra vinculada (preenchimento avulso)</option>
-                    {obras.map((o) => (
-                      <option key={o.id} value={o.id}>
-                        {o.rodovia ? `${o.rodovia} · ` : ''}
-                        {o.nome}
-                        {o.lote ? ` (${o.lote})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+        {/* 3. Running List of Photos / Points in This Vistoria */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-mono-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-bold text-slate-700">
+              <span className="text-slate-950 uppercase">
+                Lista Corrida da Vistoria ({itens.length})
+              </span>
+              {itens.length > 0 && (
+                <>
+                  <span className="text-emerald-800">{summaryCounts.conforme} conforme</span>
+                  <span className="text-amber-800">{summaryCounts.pendencia} pendência</span>
+                  <span className="text-red-800">{summaryCounts.paralisado} paralisado</span>
+                </>
               )}
+            </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
-                <div className="sm:col-span-12">
-                  <label
-                    htmlFor="vistoria-nome-obra"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Nome da Obra
-                  </label>
-                  <input
-                    id="vistoria-nome-obra"
-                    type="text"
-                    placeholder="Ex: Implantação e pavimentação da SC-350"
-                    value={nomeObra}
-                    onChange={(e) => setNomeObra(e.target.value)}
-                    className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label
-                    htmlFor="vistoria-rodovia"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Rodovia
-                  </label>
-                  <input
-                    id="vistoria-rodovia"
-                    type="text"
-                    placeholder="Ex: SC-350"
-                    value={rodovia}
-                    onChange={(e) => setRodovia(e.target.value)}
-                    className="font-mono-tabular min-h-[46px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <div className="sm:col-span-8">
-                  <label
-                    htmlFor="vistoria-trecho"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Trecho
-                  </label>
-                  <input
-                    id="vistoria-trecho"
-                    type="text"
-                    placeholder="Ex: Abelardo Luz / Passos Maia ou Entr. SC-466 - Seara"
-                    value={trecho}
-                    onChange={(e) => setTrecho(e.target.value)}
-                    className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <div className="sm:col-span-12">
-                  <label
-                    htmlFor="vistoria-fiscal"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Fiscal
-                  </label>
-                  <input
-                    id="vistoria-fiscal"
-                    type="text"
-                    placeholder="Nome do fiscal"
-                    value={fiscalResponsavel}
-                    onChange={(e) => setFiscalResponsavel(e.target.value)}
-                    className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  />
-                </div>
-              </div>
-            </section>
-
-            {/* Section 2: Date, Time & Coordinates */}
-            <section className="rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:p-5">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-bold text-slate-900">
-                  2. Localização, SRE e Estaca
-                </h2>
-                <button
-                  type="button"
-                  onClick={handleRecalculateKmFromCoords}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
-                >
-                  <Route className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
-                  <span>Calcular Km no Traçado</span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="vistoria-data"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Data
-                  </label>
-                  <input
-                    id="vistoria-data"
-                    type="date"
-                    value={data}
-                    onChange={(e) => setData(e.target.value)}
-                    className="font-mono-tabular min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="vistoria-hora"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Hora
-                  </label>
-                  <input
-                    id="vistoria-hora"
-                    type="time"
-                    value={hora}
-                    onChange={(e) => setHora(e.target.value)}
-                    className="font-mono-tabular min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="vistoria-lat"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Latitude
-                  </label>
-                  <input
-                    id="vistoria-lat"
-                    type="text"
-                    inputMode="decimal"
-                    placeholder="-26.310500"
-                    value={latitude}
-                    onChange={(e) => setLatitude(e.target.value)}
-                    className="font-mono-tabular min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="vistoria-lng"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Longitude
-                  </label>
-                  <input
-                    id="vistoria-lng"
-                    type="text"
-                    inputMode="decimal"
-                    placeholder="-48.861500"
-                    value={longitude}
-                    onChange={(e) => setLongitude(e.target.value)}
-                    className="font-mono-tabular min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="vistoria-sre"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Trecho SRE
-                  </label>
-                  <input
-                    id="vistoria-sre"
-                    type="text"
-                    list="sre-sugestoes"
-                    placeholder="Ex: 101BSC0150"
-                    value={trechoSre}
-                    onChange={(e) => setTrechoSre(e.target.value)}
-                    className="font-mono-tabular min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
-                  />
-                  {segments.length > 0 && (
-                    <datalist id="sre-sugestoes">
-                      {segments.map((seg) => (
-                        <option key={seg.id} value={seg.sreCode}>
-                          {seg.rodovia} ({seg.localInicio} → {seg.localFim})
-                        </option>
-                      ))}
-                    </datalist>
-                  )}
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="vistoria-km"
-                    className="mb-1 block text-xs font-semibold text-slate-700"
-                  >
-                    Km / Estaca (automático ou manual)
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      id="vistoria-km"
-                      type="text"
-                      placeholder="Ex: Km 12+450"
-                      value={estacaKm}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setEstacaKm(val);
-                        setManualKmOverride(true);
-                        setManualLoteOverride(false);
-                        setKmDiagnostics(null);
-                        const activeOrSelected =
-                          (obraId ? obras.find((o) => o.id === obraId) : null) ||
-                          (activeObraId ? obras.find((o) => o.id === activeObraId) : null);
-                        const parsedManualKm = parseKmValueInput(val);
-                        if (activeOrSelected && parsedManualKm !== null) {
-                          const matched = resolveLoteByKm(activeOrSelected, parsedManualKm);
-                          if (matched) {
-                            setLote(matched);
-                            setAutoLoteMatch(matched);
-                          } else {
-                            setAutoLoteMatch(null);
-                            setLote(activeOrSelected.lote);
-                          }
-                        } else {
-                          setAutoLoteMatch(null);
-                        }
-                      }}
-                      className="font-mono-tabular min-h-[48px] min-w-0 flex-1 rounded-xl border-2 border-slate-400 bg-white px-3 py-2 text-base font-bold text-slate-950 placeholder:font-normal placeholder:text-slate-400 focus:border-amber-600 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleRecalculateKmFromCoords}
-                      title="Recalcular Km usando a Obra selecionada e as coordenadas atuais"
-                      className="inline-flex min-h-[48px] shrink-0 items-center gap-1.5 rounded-xl bg-slate-950 px-3 py-2 text-xs font-bold text-white shadow-sm transition-colors hover:bg-slate-800 active:scale-[0.98]"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                      <span>Recalcular</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Lote Identificado diretamente abaixo do Km/Estaca */}
-                <div className="sm:col-span-2">
-                  <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-                    <label
-                      htmlFor="vistoria-lote"
-                      className="block text-xs font-semibold text-slate-700"
-                    >
-                      Lote Identificado{' '}
-                      {autoLoteMatch ? (
-                        <span className="font-bold text-emerald-800">
-                          (identificado pela faixa de Km)
-                        </span>
-                      ) : manualLoteOverride ? (
-                        <span className="font-semibold text-amber-800">
-                          (ajustado manualmente)
-                        </span>
-                      ) : (
-                        <span className="font-normal text-slate-500">
-                          (automático ou manual)
-                        </span>
-                      )}
-                    </label>
-                    {manualLoteOverride && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setManualLoteOverride(false);
-                          const currentObra =
-                            (obraId ? obras.find((o) => o.id === obraId) : null) ||
-                            (activeObraId ? obras.find((o) => o.id === activeObraId) : null);
-                          const kmNum = manualKmOverride
-                            ? parseKmValueInput(estacaKm)
-                            : (kmDiagnostics?.totalKm ?? parseKmValueInput(estacaKm));
-                          const matched =
-                            currentObra && kmNum !== null
-                              ? resolveLoteByKm(currentObra, kmNum)
-                              : null;
-                          const nextVal = matched || currentObra?.lote || '';
-                          setLote(nextVal);
-                          setAutoLoteMatch(matched);
-                          if (rawFotoDataUrl) {
-                            void restampExistingPhoto({ lote: nextVal });
-                          }
-                        }}
-                        className="text-[11px] font-bold text-amber-800 underline hover:text-amber-950"
-                      >
-                        Usar automático
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    id="vistoria-lote"
-                    type="text"
-                    placeholder="Ex: Lote 1, Lote 2"
-                    value={lote}
-                    onChange={(e) => {
-                      setLote(e.target.value);
-                      setManualLoteOverride(true);
-                      setAutoLoteMatch(null);
-                    }}
-                    className={`min-h-[48px] w-full rounded-xl border-2 px-3 py-2 text-sm font-bold text-slate-950 focus:outline-none ${
-                      autoLoteMatch
-                        ? 'border-emerald-600 bg-emerald-50/40 focus:border-emerald-800 focus:bg-white'
-                        : 'border-slate-300 bg-slate-50 focus:border-slate-950 focus:bg-white'
-                    }`}
-                  />
-                  {(() => {
-                    const currentObra =
-                      (obraId ? obras.find((o) => o.id === obraId) : null) ||
-                      (activeObraId ? obras.find((o) => o.id === activeObraId) : null);
-                    if (!currentObra) return null;
-                    const kmNum = manualKmOverride
-                      ? parseKmValueInput(estacaKm)
-                      : (kmDiagnostics?.totalKm ?? parseKmValueInput(estacaKm));
-                    const faixas = currentObra.lotesFaixas || [];
-                    if (faixas.length === 0) {
-                      return (
-                        <p className="mt-1 text-[11px] text-slate-600">
-                          Obra sem faixas de Lote por Km cadastradas — usando lote padrão:{' '}
-                          <strong className="text-slate-900">{currentObra.lote || '—'}</strong>
-                        </p>
-                      );
-                    }
-                    const matchedRange =
-                      kmNum !== null && !manualLoteOverride && autoLoteMatch
-                        ? faixas.find(
-                            (f) =>
-                              f.nome.trim() === autoLoteMatch &&
-                              kmNum >= Math.min(f.kmInicio, f.kmFim) - 0.0005 &&
-                              kmNum <= Math.max(f.kmInicio, f.kmFim) + 0.0005
-                          ) || faixas.find((f) => f.nome.trim() === autoLoteMatch)
-                        : null;
-                    if (autoLoteMatch && matchedRange) {
-                      return (
-                        <p className="mt-1 text-[11px] font-semibold text-emerald-800">
-                          Lote detectado automaticamente:{' '}
-                          <strong className="text-emerald-950">{autoLoteMatch}</strong> (Km{' '}
-                          {parseFloat(String(matchedRange.kmInicio).replace(',', '.')).toFixed(3)} até Km{' '}
-                          {parseFloat(String(matchedRange.kmFim).replace(',', '.')).toFixed(3)})
-                          {currentObra.lote && currentObra.lote !== autoLoteMatch
-                            ? ` · substituiu "${currentObra.lote}"`
-                            : ''}
-                        </p>
-                      );
-                    }
-                    if (kmNum !== null && !manualLoteOverride) {
-                      return (
-                        <p className="mt-1 text-[11px] font-semibold text-amber-800">
-                          Km {kmNum.toFixed(3)} fora das faixas cadastradas (
-                          {faixas
-                            .map(
-                              (f) =>
-                                `${f.nome}: ${parseFloat(String(f.kmInicio).replace(',', '.')).toFixed(3)}–${parseFloat(String(f.kmFim).replace(',', '.')).toFixed(3)}`
-                            )
-                            .join(' | ')}
-                          )
-                        </p>
-                      );
-                    }
-                    return null;
-                  })()}
-                </div>
-
-                {/* Painel de Conferência Transparente do Cálculo do Km */}
-                {kmDiagnostics && (
-                  <div className="sm:col-span-2 space-y-1 rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-[11px] font-semibold leading-relaxed text-slate-800">
-                    <div className="font-mono-tabular text-slate-950">
-                      <span className="font-sans font-bold text-slate-700">
-                        {kmDiagnostics.inverted ? 'Fórmula (decrescente): ' : 'Fórmula: '}
-                      </span>
-                      {kmDiagnostics.inverted ? (
-                        <>
-                          {kmDiagnostics.kmFinalUsed.toFixed(3)} - (
-                          {kmDiagnostics.kmFinalUsed.toFixed(3)} -{' '}
-                          {kmDiagnostics.kmInicialUsed.toFixed(3)}) ×{' '}
-                          {kmDiagnostics.rawProportion.toFixed(4)}
-                        </>
-                      ) : (
-                        <>
-                          {kmDiagnostics.kmInicialUsed.toFixed(3)} + (
-                          {kmDiagnostics.kmFinalUsed.toFixed(3)} -{' '}
-                          {kmDiagnostics.kmInicialUsed.toFixed(3)}) ×{' '}
-                          {kmDiagnostics.rawProportion.toFixed(4)}
-                        </>
-                      )}{' '}
-                      +{' '}
-                      {kmDiagnostics.offsetAjusteKm >= 0
-                        ? kmDiagnostics.offsetAjusteKm.toFixed(3)
-                        : `(${kmDiagnostics.offsetAjusteKm.toFixed(3)})`}{' '}
-                      ={' '}
-                      <strong className="text-emerald-900">
-                        {kmDiagnostics.totalKm.toFixed(3)} km ({kmDiagnostics.formattedKm})
-                      </strong>
-                      {!kmDiagnostics.usedProportionalRange && (
-                        <span className="ml-1.5 font-sans text-[10px] font-semibold text-amber-800">
-                          (Km Fim da Obra em branco → usando Km Início + L)
-                        </span>
-                      )}
-                    </div>
-                    <div>
-                      Trecho usado:{' '}
-                      <strong className="text-slate-950">{kmDiagnostics.trechoName}</strong> | L:{' '}
-                      <strong className="font-mono-tabular text-slate-950">
-                        {kmDiagnostics.lineLengthKm.toFixed(3)} km
-                      </strong>{' '}
-                      | d:{' '}
-                      <strong className="font-mono-tabular text-slate-950">
-                        {kmDiagnostics.distanceFromStartKm.toFixed(3)} km
-                      </strong>{' '}
-                      | P:{' '}
-                      <strong className="font-mono-tabular text-slate-950">
-                        {(kmDiagnostics.rawProportion * 100).toFixed(2)}%
-                      </strong>{' '}
-                      | Sentido:{' '}
-                      <strong
-                        className={
-                          kmDiagnostics.inverted ? 'text-amber-800' : 'text-emerald-800'
-                        }
-                      >
-                        {kmDiagnostics.inverted ? 'Invertido (Km decrescente)' : 'Normal'}
-                      </strong>
-                      {autoLoteMatch && (
-                        <>
-                          {' '}
-                          | Lote:{' '}
-                          <strong className="text-slate-950">{autoLoteMatch}</strong>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {!kmDiagnostics && kmDiagWarning && (
-                  <div className="sm:col-span-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-950">
-                    {kmDiagWarning}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* Section 3: Quick Category Selection */}
-            <section className="rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:p-5">
-              <h2 className="mb-3 text-sm font-bold text-slate-900">
-                3. Categoria da Vistoria
-              </h2>
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                {VISTORIA_CATEGORIAS.map((item) => {
-                  const active = categoria === item;
-                  return (
-                    <button
-                      key={item}
-                      type="button"
-                      onClick={() => setCategoria(item)}
-                      aria-pressed={active}
-                      className={`flex min-h-[54px] items-center justify-between gap-2 rounded-xl border-2 px-3 py-2.5 text-left text-xs font-bold transition-all active:scale-[0.98] sm:text-sm ${
-                        active
-                          ? 'border-slate-950 bg-slate-950 text-white shadow-sm'
-                          : 'border-slate-300 bg-slate-50 text-slate-900 hover:border-slate-400 hover:bg-slate-100'
-                      }`}
-                    >
-                      <span className="leading-tight">{item}</span>
-                      {active && (
-                        <Check className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* Section 4: Status Selection */}
-            <section className="rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:p-5">
-              <h2 className="mb-3 text-sm font-bold text-slate-900">
-                4. Status da Frente de Serviço
-              </h2>
-              <div className="grid grid-cols-3 gap-2.5">
-                {VISTORIA_STATUSES.map((st) => {
-                  const active = status === st;
-                  let styleClass =
-                    'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100';
-                  let Icon = CheckCircle2;
-
-                  if (st === 'Conforme') {
-                    Icon = CheckCircle2;
-                    if (active) {
-                      styleClass =
-                        'border-emerald-700 bg-emerald-700 text-white shadow-sm';
-                    } else {
-                      styleClass =
-                        'border-emerald-300 bg-emerald-50 text-emerald-950 hover:bg-emerald-100';
-                    }
-                  } else if (st === 'Pendência') {
-                    Icon = AlertTriangle;
-                    if (active) {
-                      styleClass =
-                        'border-amber-600 bg-amber-600 text-white shadow-sm';
-                    } else {
-                      styleClass =
-                        'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100';
-                    }
-                  } else {
-                    Icon = OctagonAlert;
-                    if (active) {
-                      styleClass = 'border-red-700 bg-red-700 text-white shadow-sm';
-                    } else {
-                      styleClass =
-                        'border-red-300 bg-red-50 text-red-950 hover:bg-red-100';
-                    }
-                  }
-
-                  return (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setStatus(st)}
-                      aria-pressed={active}
-                      className={`flex min-h-[60px] flex-col items-center justify-center gap-1 rounded-xl border-2 px-2 py-2.5 text-center text-xs font-bold transition-all active:scale-[0.98] sm:text-sm ${styleClass}`}
-                    >
-                      <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
-                      <span className="whitespace-nowrap">{st}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          </div>
-
-          {/* Right Column: Photo Capture (EXIF + Km calc + technical footer), Notes & Save CTA */}
-          <div className="space-y-5 lg:col-span-5">
-            {/* Section 5: Camera / Photo */}
-            <section className="rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:p-5">
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <h2 className="text-sm font-bold text-slate-900">
-                  5. Registro Fotográfico
-                </h2>
-                {fotoTamanhoKb && (
-                  <span className="font-mono-tabular text-xs font-semibold text-slate-600">
-                    Comprimida · {fotoTamanhoKb} KB
-                  </span>
-                )}
-              </div>
-              <p className="mb-3 text-xs text-slate-600">
-                Lê GPS/data EXIF da foto (câmera ou galeria), calcula o Km no traçado e grava a
-                tarja técnica no rodapé.
-              </p>
-
-              <input
-                ref={cameraInputRef}
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handlePhotoChange}
-                className="hidden"
-                aria-label="Tirar foto com a câmera do aparelho"
-              />
-
-              <input
-                ref={galleryInputRef}
-                type="file"
-                accept="image/*"
-                onChange={handlePhotoChange}
-                className="hidden"
-                aria-label="Selecionar foto da galeria"
-              />
-
-              {!fotoDataUrl ? (
-                <div className="space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={() => cameraInputRef.current?.click()}
-                    disabled={isCompressingPhoto}
-                    className="flex min-h-[72px] w-full items-center justify-center gap-3 rounded-xl border-2 border-dashed border-slate-900 bg-amber-50 px-4 py-4 text-base font-bold text-slate-950 transition-colors hover:bg-amber-100 active:scale-[0.99] disabled:opacity-60"
-                  >
-                    {isCompressingPhoto ? (
-                      <Loader2 className="h-6 w-6 animate-spin text-amber-700" aria-hidden="true" />
-                    ) : (
-                      <Camera className="h-6 w-6 text-amber-700" aria-hidden="true" />
-                    )}
-                    <span>
-                      {isCompressingPhoto ? 'Lendo EXIF e calculando Km...' : 'Tirar Foto'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => galleryInputRef.current?.click()}
-                    disabled={isCompressingPhoto}
-                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100"
-                  >
-                    <ImagePlus className="h-4 w-4" aria-hidden="true" />
-                    <span>Escolher foto da galeria</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <div className="relative overflow-hidden rounded-xl border border-slate-300 bg-slate-100">
-                    <img
-                      src={fotoDataUrl}
-                      alt="Pré-visualização da vistoria com tarja técnica"
-                      className="max-h-72 w-full object-contain"
-                    />
-                  </div>
-                  {photoSourceHint && (
-                    <p className="text-[11px] font-semibold text-slate-700">
-                      {photoSourceHint}
-                    </p>
-                  )}
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => cameraInputRef.current?.click()}
-                      className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900 hover:bg-slate-100"
-                    >
-                      <Camera className="h-4 w-4" aria-hidden="true" />
-                      <span>Câmera</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => galleryInputRef.current?.click()}
-                      className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900 hover:bg-slate-100"
-                    >
-                      <ImagePlus className="h-4 w-4" aria-hidden="true" />
-                      <span>Galeria</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRawFotoDataUrl(undefined);
-                        setFotoDataUrl(undefined);
-                        setFotoTamanhoKb(undefined);
-                        setPhotoSourceHint(null);
-                      }}
-                      className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-800 hover:bg-red-100"
-                      aria-label="Remover foto"
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  </div>
-                </div>
-              )}
-            </section>
-
-            {/* Section 6: Technical Notes */}
-            <section className="rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:p-5">
-              <label
-                htmlFor="vistoria-obs"
-                className="mb-2 block text-sm font-bold text-slate-900"
+            {itens.length > 1 && (
+              <button
+                type="button"
+                onClick={handleSortItemsByKm}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
               >
-                6. Observações Técnicas
-              </label>
-              <textarea
-                id="vistoria-obs"
-                rows={4}
-                placeholder="Descreva patologias, serviços executados, interferências, equipe ou orientações técnicas..."
-                value={observacoes}
-                onChange={(e) => setObservacoes(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-3 text-sm leading-relaxed text-slate-950 placeholder:text-slate-400 focus:border-slate-950 focus:bg-white focus:outline-none"
-              />
-            </section>
-
-            {/* Submit Button */}
-            <button
-              type="submit"
-              disabled={isSaving || isCompressingPhoto}
-              className="flex min-h-[60px] w-full items-center justify-center gap-2.5 rounded-2xl bg-slate-950 px-6 py-4 text-base font-bold text-white shadow-lg transition-all hover:bg-slate-800 active:scale-[0.98] disabled:opacity-60"
-            >
-              {isSaving ? (
-                <Loader2 className="h-5 w-5 animate-spin text-amber-400" aria-hidden="true" />
-              ) : (
-                <Save className="h-5 w-5 text-amber-400" aria-hidden="true" />
-              )}
-              <span>{isSaving ? 'Salvando...' : 'Salvar Vistoria'}</span>
-            </button>
+                <ArrowUpDown className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                <span>Ordenar por Km crescente</span>
+              </button>
+            )}
           </div>
-        </form>
+
+          {itens.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
+              <p className="text-sm font-bold text-slate-900">
+                Nenhuma foto ou ocorrência adicionada ainda
+              </p>
+              <p className="mx-auto mt-1 max-w-md text-xs text-slate-600">
+                Toque em <strong>+ Adicionar Foto / Ponto (Galeria)</strong> para importar várias
+                fotos de uma vez ou em <strong>Câmera</strong> para fotografar em sequência. Cada
+                foto aparecerá abaixo em lista corrida.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {itens.map((item, idx) => {
+                const canRestamp = rawPhotoCacheRef.current.has(item.id);
+                return (
+                  <article
+                    key={item.id}
+                    className="rounded-2xl border border-slate-300 bg-white p-3.5 shadow-sm sm:p-4"
+                  >
+                    <div className="flex flex-col gap-3.5 sm:flex-row">
+                      {/* Left: Stamped Photo Thumbnail */}
+                      <div className="flex shrink-0 flex-row items-center gap-3 sm:w-40 sm:flex-col sm:items-stretch">
+                        {item.fotoDataUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedPhotoItem(item)}
+                            className="relative h-28 w-28 shrink-0 overflow-hidden rounded-xl border border-slate-300 bg-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-950 sm:h-32 sm:w-full"
+                            aria-label={`Ampliar foto #${idx + 1}`}
+                          >
+                            <img
+                              src={item.fotoDataUrl}
+                              alt={`Foto ponto #${idx + 1} ${item.estacaKm}`}
+                              loading="lazy"
+                              decoding="async"
+                              className="h-full w-full object-cover"
+                            />
+                            <span className="font-mono-tabular absolute top-1.5 left-1.5 rounded-md bg-slate-950/85 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                              #{String(idx + 1).padStart(2, '0')}
+                            </span>
+                            {item.fotoTamanhoKb && (
+                              <span className="font-mono-tabular absolute right-1.5 bottom-1.5 rounded-md bg-slate-950/80 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                                {item.fotoTamanhoKb} KB
+                              </span>
+                            )}
+                          </button>
+                        ) : (
+                          <div className="flex h-24 w-24 shrink-0 flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-500 sm:h-28 sm:w-full">
+                            <span className="font-mono-tabular text-xs font-bold text-slate-700">
+                              #{String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <span className="mt-1 text-[11px]">Sem foto</span>
+                          </div>
+                        )}
+
+                        <div className="flex flex-1 flex-col gap-1.5 text-[11px] text-slate-600 sm:flex-none">
+                          <div className="font-mono-tabular flex items-center gap-1">
+                            <MapPin className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            <span className="truncate">
+                              {item.latitude !== null && item.longitude !== null
+                                ? `${item.latitude.toFixed(5)}, ${item.longitude.toFixed(5)}`
+                                : 'Sem GPS'}
+                            </span>
+                          </div>
+                          <div className="font-mono-tabular text-[10px] text-slate-500">
+                            {formatDateBr(item.data)} {item.hora}
+                            {item.gpsOrigem ? ` · ${item.gpsOrigem}` : ''}
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleRefreshItemGps(item.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                              title="Atualizar coordenadas pelo GPS atual"
+                            >
+                              <Crosshair className="h-3 w-3" />
+                              <span>GPS</span>
+                            </button>
+
+                            {canRestamp && (
+                              <button
+                                type="button"
+                                disabled={restampingItemId === item.id}
+                                onClick={() => handleRestampItemPhoto(item)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                                title="Atualizar carimbo da foto com Km/dados editados"
+                              >
+                                <RefreshCw
+                                  className={`h-3 w-3 ${
+                                    restampingItemId === item.id ? 'animate-spin' : ''
+                                  }`}
+                                />
+                                <span>Recarimbar</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Right: Km/Estaca + Categoria + Status + Observação */}
+                      <div className="min-w-0 flex-1 space-y-2.5">
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                          <div className="sm:col-span-5">
+                            <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                              Km / Estaca
+                            </label>
+                            <input
+                              type="text"
+                              value={item.estacaKm}
+                              onChange={(e) => updateItemField(item.id, 'estacaKm', e.target.value)}
+                              placeholder="Ex: Km 48+550"
+                              className="font-mono-tabular min-h-[40px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm font-extrabold text-amber-900 focus:border-slate-950 focus:bg-white focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-5">
+                            <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                              Categoria
+                            </label>
+                            <select
+                              value={item.categoria}
+                              onChange={(e) =>
+                                updateItemField(
+                                  item.id,
+                                  'categoria',
+                                  e.target.value as VistoriaCategoria
+                                )
+                              }
+                              className="min-h-[40px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-950 focus:border-slate-950 focus:bg-white focus:outline-none"
+                            >
+                              {VISTORIA_CATEGORIAS.map((cat) => (
+                                <option key={cat} value={cat}>
+                                  {cat}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-end justify-end sm:col-span-2">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveItem(item.id)}
+                              className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-600 hover:border-red-300 hover:bg-red-50 hover:text-red-800"
+                              aria-label={`Remover ponto #${idx + 1}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span className="sm:hidden">Remover</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Status Selector */}
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {VISTORIA_STATUSES.map((st) => {
+                            const active = item.status === st;
+                            const activeClasses =
+                              st === 'Conforme'
+                                ? 'border-emerald-700 bg-emerald-700 text-white'
+                                : st === 'Pendência'
+                                ? 'border-amber-600 bg-amber-600 text-white'
+                                : 'border-red-700 bg-red-700 text-white';
+                            return (
+                              <button
+                                key={st}
+                                type="button"
+                                onClick={() => updateItemField(item.id, 'status', st as VistoriaStatus)}
+                                className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border px-2 py-1 text-xs font-bold transition-colors ${
+                                  active
+                                    ? activeClasses
+                                    : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {st === 'Conforme' && <CheckCircle2 className="h-3.5 w-3.5" />}
+                                {st === 'Pendência' && <AlertTriangle className="h-3.5 w-3.5" />}
+                                {st === 'Paralisado' && <OctagonAlert className="h-3.5 w-3.5" />}
+                                <span>{st}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Observation Field */}
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                            Observação Técnica
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={item.observacoes}
+                            onChange={(e) =>
+                              updateItemField(item.id, 'observacoes', e.target.value)
+                            }
+                            placeholder="Descreva o serviço executado, anomalia ou pendência observada neste ponto..."
+                            className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-950 placeholder:text-slate-400 focus:border-slate-950 focus:bg-white focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Bottom Save / Finalize Bar */}
+        {itens.length > 0 && (
+          <div className="flex flex-col gap-2.5 rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+            <div className="text-xs text-slate-600">
+              <strong className="text-slate-950">{titulo || 'Vistoria Técnica'}</strong> ·{' '}
+              {itens.length} {itens.length === 1 ? 'ocorrência' : 'ocorrências'} prontas para o
+              relatório corrido.
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => handleSaveAndFinish(false)}
+                className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl border-2 border-slate-900 bg-white px-4 py-2 text-xs font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-50 sm:flex-initial"
+              >
+                <Save className="h-4 w-4" aria-hidden="true" />
+                <span>Salvar Alterações</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => handleSaveAndFinish(true)}
+                className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-slate-950 px-5 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-slate-800 disabled:opacity-50 sm:flex-initial"
+              >
+                {isSaving ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+                ) : (
+                  <Check className="h-4 w-4 text-amber-400" />
+                )}
+                <span>Salvar e Abrir Relatório Corrido</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Photo Lightbox */}
+      {expandedPhotoItem && expandedPhotoItem.fotoDataUrl && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4"
+          onClick={() => setExpandedPhotoItem(null)}
+        >
+          <div
+            className="relative max-h-[90vh] w-full max-w-2xl overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+              <div>
+                <div className="font-mono-tabular text-sm font-bold text-slate-950">
+                  {expandedPhotoItem.estacaKm || 'Sem Km'} · {expandedPhotoItem.categoria}
+                </div>
+                <div className="text-xs text-slate-600">
+                  {formatDateBr(expandedPhotoItem.data)} {expandedPhotoItem.hora}
+                  {expandedPhotoItem.fotoTamanhoKb ? ` · ${expandedPhotoItem.fotoTamanhoKb} KB` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExpandedPhotoItem(null)}
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100"
+                aria-label="Fechar foto"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <img
+              src={expandedPhotoItem.fotoDataUrl}
+              alt="Foto carimbada ampliada"
+              className="max-h-[75vh] w-full bg-slate-100 object-contain"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
