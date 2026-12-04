@@ -1,6 +1,6 @@
 import type { LineString, MultiLineString } from 'geojson';
 
-export type TabId = 'mapa' | 'obras' | 'vistoria' | 'registros';
+export type TabId = 'inicio' | 'vistoria' | 'diario' | 'obras' | 'malhas' | 'offline';
 
 export const VISTORIA_CATEGORIAS = [
   'Pavimento',

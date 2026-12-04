@@ -42,13 +42,17 @@ export interface WordExportResult {
   totalCount: number;
 }
 
-const TARGET_PHOTO_WIDTH_PX = 560; // ~14.8 cm at 96 DPI (fits comfortably inside A4 margins)
-const MAX_PHOTO_HEIGHT_PX = 540;
+// Standard 7.5 cm x 5.5 cm photo box at 96 DPI (landscape: 283x208 px; portrait: 208x283 px)
+const LANDSCAPE_WIDTH_PX = 283;
+const LANDSCAPE_HEIGHT_PX = 208;
+const PORTRAIT_WIDTH_PX = 208;
+const PORTRAIT_HEIGHT_PX = 283;
 
 const FONT_FAMILY = 'Calibri';
 const COLOR_DARK = '0F172A';
 const COLOR_MUTED = '475569';
 const COLOR_BORDER = 'CBD5E1';
+const COLOR_GRID_BORDER = 'E2E8F0';
 const COLOR_ACCENT = 'B45309';
 const COLOR_SHADE_HEADER = 'F1F5F9';
 const COLOR_SHADE_CARD = 'F8FAFC';
@@ -195,23 +199,33 @@ function measureDataUrlInBrowser(
   });
 }
 
-function computeProportionalPhotoBox(
+/**
+ * Computes orientation-aware Word image dimensions bounded to 7.5 cm x 5.5 cm
+ * (283 x 208 px for landscape, 208 x 283 px for portrait) while strictly preserving
+ * the natural aspect ratio so photos never stretch or distort.
+ */
+export function computeStandardPhotoBox(
   naturalWidth: number,
   naturalHeight: number
-): { width: number; height: number } {
+): { width: number; height: number; orientation: 'landscape' | 'portrait' } {
   if (naturalWidth <= 0 || naturalHeight <= 0) {
-    return { width: TARGET_PHOTO_WIDTH_PX, height: Math.round(TARGET_PHOTO_WIDTH_PX * 0.75) };
+    return {
+      width: LANDSCAPE_WIDTH_PX,
+      height: LANDSCAPE_HEIGHT_PX,
+      orientation: 'landscape',
+    };
   }
-  const aspect = naturalHeight / naturalWidth;
-  let width = TARGET_PHOTO_WIDTH_PX;
-  let height = Math.round(width * aspect);
 
-  // Prevent vertical/portrait photos from overflowing an A4 page and detaching from their caption
-  if (height > MAX_PHOTO_HEIGHT_PX) {
-    height = MAX_PHOTO_HEIGHT_PX;
-    width = Math.max(220, Math.round(height / aspect));
-  }
-  return { width, height };
+  const isLandscape = naturalWidth >= naturalHeight;
+  const maxWidth = isLandscape ? LANDSCAPE_WIDTH_PX : PORTRAIT_WIDTH_PX;
+  const maxHeight = isLandscape ? LANDSCAPE_HEIGHT_PX : PORTRAIT_HEIGHT_PX;
+  const orientation = isLandscape ? 'landscape' : 'portrait';
+
+  const scale = Math.min(maxWidth / naturalWidth, maxHeight / naturalHeight);
+  const width = Math.max(1, Math.round(naturalWidth * scale));
+  const height = Math.max(1, Math.round(naturalHeight * scale));
+
+  return { width, height, orientation };
 }
 
 async function prepareEmbeddedImage(dataUrl: string): Promise<{
@@ -256,7 +270,7 @@ async function prepareEmbeddedImage(dataUrl: string): Promise<{
     }
   }
 
-  const box = computeProportionalPhotoBox(
+  const box = computeStandardPhotoBox(
     naturalDims?.width || 1600,
     naturalDims?.height || 1200
   );
@@ -538,7 +552,7 @@ export async function buildVistoriaWordDocument(
     );
   }
 
-  // 3. Seção: Registro Fotográfico (na ordem crescente de quilometragem)
+  // 3. Seção: Registro Fotográfico (grade limpa de 2 colunas em ordem crescente de Km)
   children.push(buildSectionHeading('2. REGISTRO FOTOGRÁFICO'));
 
   let embeddedPhotoCount = 0;
@@ -559,8 +573,21 @@ export async function buildVistoriaWordDocument(
       })
     );
   } else {
-    for (let idx = 0; idx < ordered.length; idx++) {
-      const item = ordered[idx];
+    const subtleCellBorder = {
+      style: BorderStyle.SINGLE,
+      size: 4,
+      color: COLOR_GRID_BORDER,
+    };
+    const noBorder = {
+      style: BorderStyle.NONE,
+      size: 0,
+      color: 'FFFFFF',
+    };
+
+    const buildGridCellForItem = async (
+      item: VistoriaRecord,
+      idx: number
+    ): Promise<TableCell> => {
       const itemNumber = String(idx + 1).padStart(2, '0');
       const kmLabel = formatKmPlusNotation(item.estacaKm) || 'Sem Km informado';
       const coordsLabel =
@@ -569,45 +596,43 @@ export async function buildVistoriaWordDocument(
         Number.isFinite(item.latitude) &&
         Number.isFinite(item.longitude)
           ? `${item.latitude.toFixed(6)}, ${item.longitude.toFixed(6)}`
-          : 'Sem coordenadas GPS';
+          : 'Sem GPS';
       const dateTimeLabel = formatDateTimeBr(item.data, item.hora);
       const cleanObs =
         cleanTechnicalDescription(item.observacoes) ||
         'Sem observações técnicas registradas.';
 
-      // Occurrence title line (kept attached to the image/card below)
-      children.push(
+      const cellParagraphs: Paragraph[] = [
         new Paragraph({
-          spacing: { before: idx === 0 ? 120 : 280, after: 100 },
+          alignment: AlignmentType.LEFT,
+          spacing: { before: 0, after: 80 },
           keepNext: true,
           children: [
             new TextRun({
-              text: `Registro #${itemNumber} — ${kmLabel}`,
+              text: `#${itemNumber} · ${kmLabel}`,
               bold: true,
-              size: 23, // 11.5pt
+              size: 19, // 9.5pt
               font: FONT_FAMILY,
               color: COLOR_DARK,
             }),
             new TextRun({
-              text: `  ·  ${item.categoria}${item.lote ? ` (${item.lote})` : ''}`,
-              bold: true,
-              size: 21, // 10.5pt
+              text: ` · ${item.categoria}${item.lote ? ` (${item.lote})` : ''}`,
+              size: 18, // 9pt
               font: FONT_FAMILY,
               color: COLOR_MUTED,
             }),
           ],
-        })
-      );
+        }),
+      ];
 
-      // Embedded proportional photo
       if (item.fotoDataUrl) {
         const prepared = await prepareEmbeddedImage(item.fotoDataUrl);
         if (prepared) {
           embeddedPhotoCount += 1;
-          children.push(
+          cellParagraphs.push(
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { before: 40, after: 100 },
+              spacing: { before: 20, after: 90 },
               keepNext: true,
               children: [
                 new ImageRun({
@@ -623,16 +648,16 @@ export async function buildVistoriaWordDocument(
           );
         }
       } else {
-        children.push(
+        cellParagraphs.push(
           new Paragraph({
-            alignment: AlignmentType.LEFT,
-            spacing: { before: 20, after: 80 },
+            alignment: AlignmentType.CENTER,
+            spacing: { before: 120, after: 120 },
             keepNext: true,
             children: [
               new TextRun({
                 text: '[Ponto registrado sem fotografia]',
                 italics: true,
-                size: 19,
+                size: 17,
                 font: FONT_FAMILY,
                 color: COLOR_MUTED,
               }),
@@ -641,146 +666,136 @@ export async function buildVistoriaWordDocument(
         );
       }
 
-      // Structured caption block immediately below each photo (cantSplit so Word keeps it intact)
-      const boxBorder = {
-        style: BorderStyle.SINGLE,
-        size: 6,
-        color: COLOR_BORDER,
-      };
-      const accentLeftBorder = {
-        style: BorderStyle.SINGLE,
-        size: 18,
-        color: getStatusHexColor(item.status),
-      };
-
-      const captionParagraphs: Paragraph[] = [
+      // Compact technical caption immediately below the photo
+      cellParagraphs.push(
         new Paragraph({
-          spacing: { before: 0, after: 60 },
+          spacing: { before: 0, after: 40 },
           children: [
             new TextRun({
               text: 'Km/Estaca: ',
               bold: true,
-              size: 20,
+              size: 17, // 8.5pt
               font: FONT_FAMILY,
               color: COLOR_DARK,
             }),
             new TextRun({
               text: kmLabel,
               bold: true,
-              size: 20,
+              size: 17,
               font: FONT_FAMILY,
               color: COLOR_ACCENT,
             }),
             new TextRun({
-              text: '   |   Status: ',
+              text: '  |  Status: ',
               bold: true,
-              size: 20,
+              size: 17,
               font: FONT_FAMILY,
               color: COLOR_DARK,
             }),
             new TextRun({
               text: item.status,
               bold: true,
-              size: 20,
+              size: 17,
               font: FONT_FAMILY,
               color: getStatusHexColor(item.status),
             }),
+          ],
+        }),
+        new Paragraph({
+          spacing: { before: 0, after: 50 },
+          children: [
             new TextRun({
-              text: `   |   Data/Hora: `,
+              text: 'Coord.: ',
               bold: true,
-              size: 20,
+              size: 16, // 8pt
               font: FONT_FAMILY,
               color: COLOR_DARK,
             }),
             new TextRun({
-              text: dateTimeLabel,
-              size: 20,
+              text: `${coordsLabel}  ·  ${dateTimeLabel}`,
+              size: 16,
               font: FONT_FAMILY,
               color: COLOR_MUTED,
             }),
           ],
         }),
         new Paragraph({
-          spacing: { before: 0, after: 80 },
+          alignment: AlignmentType.LEFT,
+          spacing: { before: 0, after: 0, line: 230 },
           children: [
             new TextRun({
-              text: 'Coordenadas (Lat/Lng): ',
+              text: 'Obs.: ',
               bold: true,
-              size: 19,
-              font: FONT_FAMILY,
-              color: COLOR_DARK,
-            }),
-            new TextRun({
-              text: coordsLabel,
-              size: 19,
-              font: FONT_FAMILY,
-              color: COLOR_MUTED,
-            }),
-            ...(item.trechoSre && item.trechoSre !== 'Não informado'
-              ? [
-                  new TextRun({
-                    text: `   |   SRE: `,
-                    bold: true,
-                    size: 19,
-                    font: FONT_FAMILY,
-                    color: COLOR_DARK,
-                  }),
-                  new TextRun({
-                    text: item.trechoSre,
-                    size: 19,
-                    font: FONT_FAMILY,
-                    color: COLOR_MUTED,
-                  }),
-                ]
-              : []),
-          ],
-        }),
-        new Paragraph({
-          alignment: AlignmentType.JUSTIFIED,
-          spacing: { before: 0, after: 0, line: 260 },
-          children: [
-            new TextRun({
-              text: 'Observação / Descrição: ',
-              bold: true,
-              size: 20,
+              size: 17, // 8.5pt
               font: FONT_FAMILY,
               color: COLOR_DARK,
             }),
             new TextRun({
               text: cleanObs,
-              size: 20,
+              size: 17,
               font: FONT_FAMILY,
               color: COLOR_DARK,
             }),
           ],
-        }),
-      ];
+        })
+      );
 
-      children.push(
-        new Table({
-          width: { size: 100, type: WidthType.PERCENTAGE },
-          rows: [
-            new TableRow({
-              cantSplit: true,
-              children: [
-                new TableCell({
-                  width: { size: 100, type: WidthType.PERCENTAGE },
-                  shading: { fill: COLOR_SHADE_CARD, type: ShadingType.CLEAR, color: 'auto' },
-                  margins: { top: 100, bottom: 100, left: 160, right: 160 },
-                  borders: {
-                    top: boxBorder,
-                    bottom: boxBorder,
-                    right: boxBorder,
-                    left: accentLeftBorder,
-                  },
-                  children: captionParagraphs,
-                }),
-              ],
-            }),
-          ],
+      return new TableCell({
+        width: { size: 50, type: WidthType.PERCENTAGE },
+        verticalAlign: VerticalAlign.TOP,
+        shading: { fill: COLOR_SHADE_CARD, type: ShadingType.CLEAR, color: 'auto' },
+        margins: { top: 110, bottom: 120, left: 110, right: 110 },
+        borders: {
+          top: subtleCellBorder,
+          bottom: subtleCellBorder,
+          left: subtleCellBorder,
+          right: subtleCellBorder,
+        },
+        children: cellParagraphs,
+      });
+    };
+
+    const gridRows: TableRow[] = [];
+    for (let i = 0; i < ordered.length; i += 2) {
+      const leftCell = await buildGridCellForItem(ordered[i], i);
+      const rightCell =
+        i + 1 < ordered.length
+          ? await buildGridCellForItem(ordered[i + 1], i + 1)
+          : new TableCell({
+              width: { size: 50, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.TOP,
+              margins: { top: 110, bottom: 120, left: 110, right: 110 },
+              borders: {
+                top: noBorder,
+                bottom: noBorder,
+                left: noBorder,
+                right: noBorder,
+              },
+              children: [new Paragraph({ spacing: { before: 0, after: 0 } })],
+            });
+
+      gridRows.push(
+        new TableRow({
+          cantSplit: true,
+          children: [leftCell, rightCell],
         })
       );
     }
+
+    children.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: {
+          top: noBorder,
+          bottom: noBorder,
+          left: noBorder,
+          right: noBorder,
+          insideHorizontal: subtleCellBorder,
+          insideVertical: subtleCellBorder,
+        },
+        rows: gridRows,
+      })
+    );
   }
 
   const doc = new Document({
@@ -799,8 +814,8 @@ export async function buildVistoriaWordDocument(
             margin: {
               top: 1134, // 2.0 cm
               bottom: 1134, // 2.0 cm
-              left: 1417, // 2.5 cm
-              right: 1417, // 2.5 cm
+              left: 1021, // 1.8 cm (17.4 cm printable width -> two 7.5 cm photos fit cleanly)
+              right: 1021, // 1.8 cm
             },
           },
         },

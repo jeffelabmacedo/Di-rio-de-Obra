@@ -1,426 +1,1706 @@
-import * as turf from '@turf/turf';
-import { Building2, ClipboardList, Map as MapIcon, PlusCircle, WifiOff } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { InspectionFormTab } from './components/InspectionFormTab';
-import { MapTab } from './components/MapTab';
-import { ObrasTab } from './components/ObrasTab';
-import { PWAInstallButton } from './components/PWAInstallButton';
-import { RecordsTab } from './components/RecordsTab';
-import type {
-  GpsPosition,
-  MatchedSegment,
-  ObraRecord,
-  RoadSegment,
-  TabId,
-  VistoriaReport,
-} from './types';
-import { findNearestSegment } from './utils/geoParser';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  deleteObra,
-  deleteVistoria,
-  flattenVistoriaReports,
-  getAllObras,
-  getAllVistorias,
-  getStoredNetwork,
-  loadActiveObraId,
-  requestPersistentOfflineStorage,
-  saveActiveObraId,
-  saveObra,
-  saveStoredNetwork,
-  saveVistoria,
-} from './utils/storage';
+  LayoutDashboard,
+  FileText,
+  HardHat,
+  Map as MapIcon,
+  Menu,
+  X,
+  Compass,
+  MapPin,
+  Camera,
+  Download,
+  Plus,
+  Trash2,
+  Upload,
+  Image as ImageIcon,
+  Layers,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react';
+import { exportarDocxRelatorio, FotoRegistroDocx, TextoCorridoDocx } from './exportarRelatorioDocx';
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('mapa');
-  const [segments, setSegments] = useState<RoadSegment[]>([]);
-  const [networkFileName, setNetworkFileName] = useState<string | null>(null);
-  const [gpsPosition, setGpsPosition] = useState<GpsPosition | null>(null);
-  const [matchedSegment, setMatchedSegment] = useState<MatchedSegment | null>(null);
-  const [vistorias, setVistorias] = useState<VistoriaReport[]>([]);
-  const [obras, setObras] = useState<ObraRecord[]>([]);
-  const [activeObraId, setActiveObraId] = useState<string | null>(() => loadActiveObraId());
-  const [focusObraTrigger, setFocusObraTrigger] = useState(0);
-  const [editingVistoriaId, setEditingVistoriaId] = useState<string | null>(null);
-  const [initialSelectedReportId, setInitialSelectedReportId] = useState<string | null>(null);
-  const [isOnline, setIsOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true
+interface SegmentoGeoSIE {
+  id: string;
+  rodovia: string;
+  trecho: string;
+  codigoTrecho: string;
+  inicioTrecho: string;
+  fimTrecho: string;
+  kmInicial: number | null;
+  kmFinal: number | null;
+  extensao: number | null;
+  situacao: string;
+  tipoPavimento: string;
+  coordenadas: [number, number][];
+  comprimentoGeometricoKm: number;
+}
+
+interface BaseGeoSIESalva {
+  nomeArquivo: string;
+  dataImportacao: string;
+  segmentos: SegmentoGeoSIE[];
+}
+
+interface ObraRodoviaria {
+  id: string;
+  nomeObra: string;
+  rodovia: string;
+  trecho: string;
+  contrato: string;
+  contratada: string;
+  fiscal: string;
+  kmInicial: number;
+  kmFinal: number;
+}
+
+interface OcorrenciaVistoria extends FotoRegistroDocx {
+  obraId: string;
+  dataVistoria: string;
+  rodovia: string;
+  trechoGeoSie: string;
+  codigoTrecho: string;
+  situacaoTrecho: string;
+  distanciaEixoMetros: number | null;
+  foraDoEixo?: boolean;
+  fonteKM?: string;
+}
+
+interface ResultadoConsultaKM {
+  rodovia: string;
+  trecho: string;
+  codigoTrecho: string;
+  kmInicial: number | null;
+  kmFinal: number | null;
+  extensao: number | null;
+  situacao: string;
+  kmCalculado: number | null;
+  estaca: string;
+  distanciaMetros: number | null;
+  foraDoEixo: boolean;
+  fonte: string;
+  detalheTecnico: string;
+}
+
+type RotaApp = 'inicio' | 'vistoria' | 'historico' | 'obras' | 'base-geosie';
+
+const DISTANCIA_MAXIMA_EIXO_KM = 0.35;
+const DB_NAME = 'fiscaliza_rodovias_sc_final_db';
+const STORE_MALHA = 'base_geosie';
+const CHAVE_MALHA = 'camada_rodovias_estaduais';
+const STORAGE_OBRAS = 'fiscaliza_sc_obras_final_v1';
+const STORAGE_OCORRENCIAS = 'fiscaliza_sc_ocorrencias_final_v1';
+
+const OBRAS_INICIAIS: ObraRodoviaria[] = [
+  {
+    id: 'obra-sc156-sao-domingos',
+    nomeObra: 'SC-156 — São Domingos / Contorno e Trecho',
+    rodovia: 'SC-156',
+    trecho: 'DIVISA SC/PR - DISTRITO VILA MILANI',
+    contrato: 'CT-042/2024-SIE',
+    contratada: 'Planaterra / CIDIRIOS',
+    fiscal: 'Eng. Jefferson Macedo',
+    kmInicial: 0,
+    kmFinal: 19.106,
+  },
+  {
+    id: 'obra-sc350-abelardo-passos',
+    nomeObra: 'SC-350 — Abelardo Luz / Passos Maia',
+    rodovia: 'SC-350',
+    trecho: 'Abelardo Luz – Passos Maia',
+    contrato: 'CT-118/2023-SIE',
+    contratada: 'Consórcio Oeste Infra',
+    fiscal: 'Eng. Jefferson Macedo',
+    kmInicial: 12.4,
+    kmFinal: 59.4,
+  },
+];
+
+function hojeIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
+}
+
+function formatarDataBr(iso: string): string {
+  if (!iso || !iso.includes('-')) return iso;
+  const [ano, mes, dia] = iso.split('-');
+  return `${dia}/${mes}/${ano}`;
+}
+
+function formatarEstacaRodoviaria(km: number): string {
+  const negativo = km < 0;
+  const absKm = Math.abs(km);
+  const inteiro = Math.floor(absKm);
+  const metros = Math.round((absKm - inteiro) * 1000);
+  const mAjustado = metros === 1000 ? 0 : metros;
+  const kAjustado = metros === 1000 ? inteiro + 1 : inteiro;
+  return `${negativo ? '-' : ''}${kAjustado}+${String(mAjustado).padStart(3, '0')}`;
+}
+
+function limparTextoApi(valor: unknown): string {
+  if (valor === null || valor === undefined) return '';
+  return String(valor)
+    .replace(/\\\//g, '/')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizarTexto(txt: string): string {
+  return limparTextoApi(txt)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+}
+
+function formatarSiglaRodoviaApi(rodovia: string): string {
+  return normalizarTexto(rodovia).replace(/[^A-Z0-9]/g, '');
+}
+
+function parseNumeroFlex(valor: unknown): number | null {
+  if (valor === null || valor === undefined || valor === '') return null;
+  const num =
+    typeof valor === 'number'
+      ? valor
+      : parseFloat(String(valor).replace(',', '.').trim());
+  return Number.isNaN(num) ? null : num;
+}
+
+function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function calcularComprimentoKm(coords: [number, number][]): number {
+  let total = 0;
+  for (let i = 1; i < coords.length; i++) {
+    total += haversineKm(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1]);
+  }
+  return total;
+}
+
+function parsearCoordenadaUnica(parte: string): number | null {
+  const limpa = parte.trim().toUpperCase();
+  if (!limpa) return null;
+
+  const dms = limpa.match(
+    /^([+-]?)\s*([NSEW]?)\s*(\d+(?:[.,]\d+)?)\s*[°º]\s*(\d+(?:[.,]\d+)?)\s*['′]\s*(\d+(?:[.,]\d+)?)\s*(?:["″])?\s*([NSEW]?)$/
   );
+  if (dms) {
+    const sinal = dms[1] === '-' ? -1 : 1;
+    const hemi = dms[2] || dms[6] || '';
+    const graus = parseFloat(dms[3].replace(',', '.'));
+    const min = parseFloat(dms[4].replace(',', '.'));
+    const seg = parseFloat(dms[5].replace(',', '.'));
+    let val = graus + min / 60 + seg / 3600;
+    if (hemi === 'S' || hemi === 'W' || hemi === 'O') val = -Math.abs(val);
+    else val *= sinal;
+    return val;
+  }
 
-  // Flattened inspection points for map markers
-  const flattenedMapVistorias = useMemo(() => flattenVistoriaReports(vistorias), [vistorias]);
+  const num = parseFloat(limpa.replace(',', '.'));
+  return Number.isNaN(num) ? null : num;
+}
 
-  // Hydrate offline IndexedDB data on startup
-  const hydrateAll = useCallback(async (overrideActiveObraId?: string | null) => {
-    const [savedVistorias, savedNetwork, savedObras] = await Promise.all([
-      getAllVistorias(),
-      getStoredNetwork(),
-      getAllObras(),
-    ]);
-    setVistorias(savedVistorias);
-    setObras(savedObras);
-    if (savedNetwork && savedNetwork.segments.length > 0) {
-      setSegments(savedNetwork.segments);
-      setNetworkFileName(savedNetwork.fileName);
+function parsearParCoordenadas(texto: string): { lat: number; lon: number } | null {
+  const partes = texto.split(',');
+  if (partes.length < 2) return null;
+  const lat = parsearCoordenadaUnica(partes[0]);
+  const lon = parsearCoordenadaUnica(partes[1]);
+  if (lat === null || lon === null) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return { lat, lon };
+}
+
+function extrairCelulaHtml(html: string, rotulos: string[]): string | null {
+  for (const rotulo of rotulos) {
+    const re = new RegExp(`<td>\\s*${rotulo}\\s*<\\/td>[\\s\\S]*?<td>(.*?)<\\/td>`, 'i');
+    const m = html.match(re);
+    if (m) {
+      const limpo = limparTextoApi(m[1].replace(/<[^>]+>/g, ''));
+      if (limpo) return limpo;
     }
+  }
+  return null;
+}
 
-    if (overrideActiveObraId !== undefined) {
-      setActiveObraId(overrideActiveObraId);
-      saveActiveObraId(overrideActiveObraId);
-    } else {
-      setActiveObraId((current) => {
-        if (current && savedObras.some((o) => o.id === current)) return current;
-        const firstId = savedObras[0]?.id ?? null;
-        saveActiveObraId(firstId);
-        return firstId;
-      });
+function lerPropObjeto(props: Record<string, any>, chaves: string[]): string | null {
+  if (!props) return null;
+  const mapa: Record<string, any> = {};
+  Object.keys(props).forEach((k) => {
+    mapa[normalizarTexto(k)] = props[k];
+  });
+  for (const chave of chaves) {
+    const val = mapa[normalizarTexto(chave)];
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      return limparTextoApi(val);
     }
-  }, []);
+  }
+  return null;
+}
 
-  useEffect(() => {
-    requestPersistentOfflineStorage();
-    hydrateAll();
-  }, [hydrateAll]);
-
-  // Track real browser connectivity for field awareness
-  useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
+async function abrirDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_MALHA)) {
+        db.createObjectStore(STORE_MALHA);
+      }
     };
-  }, []);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
 
-  const handleLoadNetwork = useCallback(
-    async (fileName: string, parsedSegments: RoadSegment[]) => {
-      setSegments(parsedSegments);
-      setNetworkFileName(fileName);
+async function salvarBaseGeoSIE(base: BaseGeoSIESalva): Promise<void> {
+  const db = await abrirDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_MALHA, 'readwrite');
+    tx.objectStore(STORE_MALHA).put(base, CHAVE_MALHA);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
 
-      await saveStoredNetwork({
-        key: 'active-network',
-        fileName,
-        loadedAt: Date.now(),
-        segments: parsedSegments,
+async function carregarBaseGeoSIE(): Promise<BaseGeoSIESalva | null> {
+  try {
+    const db = await abrirDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_MALHA, 'readonly');
+      const req = tx.objectStore(STORE_MALHA).get(CHAVE_MALHA);
+      req.onsuccess = () => resolve((req.result as BaseGeoSIESalva) || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function extrairKmlDeKmz(buffer: ArrayBuffer): Promise<string> {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  let offset = 0;
+
+  while (offset + 30 < bytes.length) {
+    if (view.getUint32(offset, true) !== 0x04034b50) break;
+    const compression = view.getUint16(offset + 8, true);
+    const compressedSize = view.getUint32(offset + 18, true);
+    const fileNameLength = view.getUint16(offset + 26, true);
+    const extraFieldLength = view.getUint16(offset + 28, true);
+    const fileName = new TextDecoder().decode(bytes.slice(offset + 30, offset + 30 + fileNameLength));
+    const dataStart = offset + 30 + fileNameLength + extraFieldLength;
+    const dataEnd = dataStart + compressedSize;
+    const fileData = bytes.slice(dataStart, dataEnd);
+
+    if (fileName.toLowerCase().endsWith('.kml')) {
+      if (compression === 0) return new TextDecoder('utf-8').decode(fileData);
+      if (compression === 8 && 'DecompressionStream' in window) {
+        const ds = new DecompressionStream('deflate-raw');
+        const writer = ds.writable.getWriter();
+        writer.write(fileData);
+        writer.close();
+        const out = await new Response(ds.readable).arrayBuffer();
+        return new TextDecoder('utf-8').decode(out);
+      }
+    }
+    offset = dataEnd;
+  }
+  throw new Error('Arquivo KML não encontrado dentro do KMZ.');
+}
+
+function extrairAtributosGeoSIE(props: Record<string, any>, htmlDesc: string, fallbackNome: string) {
+  const rodovia =
+    lerPropObjeto(props, ['Rodovia', 'Rodovia/ Acesso', 'NMRODOVIA', 'SGRODOVIA', 'sigla', 'name']) ||
+    extrairCelulaHtml(htmlDesc, ['Rodovia', 'Rodovia/ Acesso']) ||
+    fallbackNome;
+
+  const inicioTrecho =
+    lerPropObjeto(props, ['Início do Trecho', 'Inicio do Trecho', 'inicio']) ||
+    extrairCelulaHtml(htmlDesc, ['Início do Trecho', 'Inicio do Trecho']) ||
+    '';
+
+  const fimTrecho =
+    lerPropObjeto(props, ['Final do Trecho', 'Fim do Trecho', 'fim']) ||
+    extrairCelulaHtml(htmlDesc, ['Final do Trecho', 'Fim do Trecho']) ||
+    '';
+
+  const trechoDireto =
+    lerPropObjeto(props, ['Trecho', 'NMTRECHO', 'Descricao', 'Descrição']) ||
+    extrairCelulaHtml(htmlDesc, ['Trecho']);
+
+  const trecho =
+    trechoDireto ||
+    (inicioTrecho && fimTrecho ? `${inicioTrecho} - ${fimTrecho}` : inicioTrecho || fallbackNome);
+
+  const codigoTrecho =
+    lerPropObjeto(props, ['Código do Trecho', 'Codigo do Trecho', 'codigo']) ||
+    extrairCelulaHtml(htmlDesc, ['Código do Trecho', 'Codigo do Trecho']) ||
+    '-';
+
+  const kmInicial = parseNumeroFlex(
+    lerPropObjeto(props, ['KM Inicial', 'Km Inicial', 'km_inicial', 'kmIni']) ||
+      extrairCelulaHtml(htmlDesc, ['KM Inicial', 'Km Inicial'])
+  );
+
+  const kmFinal = parseNumeroFlex(
+    lerPropObjeto(props, ['KM Final', 'Km Final', 'km_final', 'kmFim']) ||
+      extrairCelulaHtml(htmlDesc, ['KM Final', 'Km Final'])
+  );
+
+  const extensao = parseNumeroFlex(
+    lerPropObjeto(props, ['Extensão', 'Extensao', 'extensao']) ||
+      extrairCelulaHtml(htmlDesc, ['Extensão', 'Extensao'])
+  );
+
+  const situacao =
+    lerPropObjeto(props, ['Situação', 'Situacao', 'Situação Física', 'Situacao Fisica']) ||
+    extrairCelulaHtml(htmlDesc, ['Situação', 'Situacao', 'Situação Física', 'Situacao Fisica']) ||
+    '-';
+
+  const tipoPavimento =
+    lerPropObjeto(props, ['Tipo de Pavimento', 'Pavimento']) ||
+    extrairCelulaHtml(htmlDesc, ['Tipo de Pavimento']) ||
+    '-';
+
+  return {
+    rodovia: limparTextoApi(rodovia).toUpperCase(),
+    trecho: limparTextoApi(trecho),
+    codigoTrecho,
+    inicioTrecho: inicioTrecho || '-',
+    fimTrecho: fimTrecho || '-',
+    kmInicial,
+    kmFinal,
+    extensao,
+    situacao,
+    tipoPavimento,
+  };
+}
+
+function parsearGeoJsonGeoSIE(texto: string): SegmentoGeoSIE[] {
+  const json = JSON.parse(texto);
+  const features = Array.isArray(json?.features) ? json.features : [];
+  const lista: SegmentoGeoSIE[] = [];
+
+  features.forEach((feat: any, idx: number) => {
+    const geom = feat?.geometry;
+    if (!geom) return;
+
+    const linhas: [number, number][][] =
+      geom.type === 'LineString'
+        ? [geom.coordinates]
+        : geom.type === 'MultiLineString'
+        ? geom.coordinates
+        : [];
+
+    const props = feat?.properties || {};
+    const htmlDesc =
+      typeof props.description === 'string'
+        ? props.description
+        : props.description?.value || '';
+
+    const attrs = extrairAtributosGeoSIE(props, htmlDesc, props.name || `Trecho ${idx + 1}`);
+
+    linhas.forEach((rawCoords, lIdx) => {
+      const coords: [number, number][] = (rawCoords || [])
+        .map((c: any) => [parseFloat(c[0]), parseFloat(c[1])] as [number, number])
+        .filter(([lon, lat]) => !Number.isNaN(lon) && !Number.isNaN(lat));
+
+      if (coords.length < 2) return;
+
+      lista.push({
+        id: `geosie-gj-${idx}-${lIdx}-${Date.now()}`,
+        ...attrs,
+        coordenadas: coords,
+        comprimentoGeometricoKm: calcularComprimentoKm(coords),
+      });
+    });
+  });
+
+  return lista;
+}
+
+async function processarArquivoGeoSIE(file: File): Promise<BaseGeoSIESalva> {
+  const lower = file.name.toLowerCase();
+  let segmentos: SegmentoGeoSIE[] = [];
+
+  if (lower.endsWith('.geojson') || lower.endsWith('.json')) {
+    segmentos = parsearGeoJsonGeoSIE(await file.text());
+  } else {
+    const kmlTexto = lower.endsWith('.kmz')
+      ? await extrairKmlDeKmz(await file.arrayBuffer())
+      : await file.text();
+
+    const xml = new DOMParser().parseFromString(kmlTexto, 'text/xml');
+    const placemarks = Array.from(xml.getElementsByTagName('Placemark'));
+
+    placemarks.forEach((pm, idx) => {
+      const nome = pm.getElementsByTagName('name')[0]?.textContent?.trim() || `Trecho ${idx + 1}`;
+      const desc = pm.getElementsByTagName('description')[0]?.textContent || '';
+
+      const propsExtra: Record<string, string> = { name: nome };
+      Array.from(pm.getElementsByTagName('SimpleData')).forEach((sd) => {
+        const key = sd.getAttribute('name');
+        if (key && sd.textContent) propsExtra[key] = sd.textContent.trim();
+      });
+      Array.from(pm.getElementsByTagName('Data')).forEach((d) => {
+        const key = d.getAttribute('name');
+        const val = d.getElementsByTagName('value')[0]?.textContent;
+        if (key && val) propsExtra[key] = val.trim();
       });
 
-      if (gpsPosition) {
-        const nearest = findNearestSegment(parsedSegments, gpsPosition.lat, gpsPosition.lng);
-        setMatchedSegment(nearest);
-      } else {
-        setMatchedSegment(null);
-      }
-    },
-    [gpsPosition]
-  );
+      const attrs = extrairAtributosGeoSIE(propsExtra, desc, nome);
+      const lineStrings = Array.from(pm.getElementsByTagName('LineString'));
 
-  const handleUpdatePosition = useCallback(
-    (pos: GpsPosition) => {
-      setGpsPosition(pos);
-      if (segments.length > 0) {
-        const nearest = findNearestSegment(segments, pos.lat, pos.lng);
-        setMatchedSegment(nearest);
-      }
-    },
-    [segments]
-  );
+      lineStrings.forEach((ls, lIdx) => {
+        const raw = ls.getElementsByTagName('coordinates')[0]?.textContent?.trim() || '';
+        const coords: [number, number][] = raw
+          .split(/\s+/)
+          .map((par) => {
+            const [lonS, latS] = par.split(',');
+            const lon = parseFloat(lonS);
+            const lat = parseFloat(latS);
+            if (Number.isNaN(lon) || Number.isNaN(lat)) return null;
+            return [lon, lat] as [number, number];
+          })
+          .filter((p): p is [number, number] => p !== null);
 
-  const handleSelectManualSegment = useCallback(
-    (segment: RoadSegment) => {
-      if (gpsPosition) {
-        const match = findNearestSegment([segment], gpsPosition.lat, gpsPosition.lng);
-        if (match) {
-          setMatchedSegment(match);
-          return;
+        if (coords.length < 2) return;
+
+        segmentos.push({
+          id: `geosie-kml-${idx}-${lIdx}-${Date.now()}`,
+          ...attrs,
+          coordenadas: coords,
+          comprimentoGeometricoKm: calcularComprimentoKm(coords),
+        });
+      });
+    });
+  }
+
+  if (segmentos.length === 0) {
+    throw new Error('Nenhum eixo rodoviário encontrado no arquivo.');
+  }
+
+  const base: BaseGeoSIESalva = {
+    nomeArquivo: file.name,
+    dataImportacao: new Date().toLocaleString('pt-BR'),
+    segmentos,
+  };
+  await salvarBaseGeoSIE(base);
+  return base;
+}
+
+function buscarMaisProximoNaLista(
+  lat: number,
+  lon: number,
+  lista: SegmentoGeoSIE[]
+): { seg: SegmentoGeoSIE; distKm: number; percorridoKm: number } | null {
+  let melhor: { seg: SegmentoGeoSIE; distKm: number; percorridoKm: number } | null = null;
+
+  for (const seg of lista) {
+    let acumulado = 0;
+    for (let i = 1; i < seg.coordenadas.length; i++) {
+      const [ax, ay] = seg.coordenadas[i - 1];
+      const [bx, by] = seg.coordenadas[i];
+      const dx = bx - ax;
+      const dy = by - ay;
+      const lenSq = dx * dx + dy * dy;
+      let t = lenSq > 0 ? ((lon - ax) * dx + (lat - ay) * dy) / lenSq : 0;
+      t = Math.max(0, Math.min(1, t));
+
+      const projLon = ax + t * dx;
+      const projLat = ay + t * dy;
+      const distPontoKm = haversineKm(lon, lat, projLon, projLat);
+      const distTrechoKm = haversineKm(ax, ay, bx, by);
+      const percorrido = acumulado + distTrechoKm * t;
+
+      if (!melhor || distPontoKm < melhor.distKm) {
+        melhor = { seg, distKm: distPontoKm, percorridoKm: percorrido };
+      }
+      acumulado += distTrechoKm;
+    }
+  }
+
+  return melhor;
+}
+
+function calcularFallbackBaseLocal(
+  lat: number,
+  lon: number,
+  base: BaseGeoSIESalva | null,
+  obra: ObraRodoviaria
+): ResultadoConsultaKM {
+  if (!base || !base.segmentos.length) {
+    return {
+      rodovia: obra.rodovia,
+      trecho: obra.trecho,
+      codigoTrecho: '-',
+      kmInicial: obra.kmInicial,
+      kmFinal: obra.kmFinal,
+      extensao: null,
+      situacao: '-',
+      kmCalculado: null,
+      estaca: 'Conferir KM',
+      distanciaMetros: null,
+      foraDoEixo: true,
+      fonte: 'Base local vazia',
+      detalheTecnico: 'Sem resposta da API e sem camada local carregada.',
+    };
+  }
+
+  const rodoviaAlvo = normalizarTexto(obra.rodovia);
+  const porRodovia = base.segmentos.filter((s) =>
+    normalizarTexto(s.rodovia).includes(rodoviaAlvo)
+  );
+  const melhor =
+    buscarMaisProximoNaLista(lat, lon, porRodovia.length > 0 ? porRodovia : base.segmentos) ||
+    buscarMaisProximoNaLista(lat, lon, base.segmentos);
+
+  if (!melhor) {
+    return {
+      rodovia: obra.rodovia,
+      trecho: obra.trecho,
+      codigoTrecho: '-',
+      kmInicial: obra.kmInicial,
+      kmFinal: obra.kmFinal,
+      extensao: null,
+      situacao: '-',
+      kmCalculado: null,
+      estaca: 'Conferir KM',
+      distanciaMetros: null,
+      foraDoEixo: true,
+      fonte: 'Base local',
+      detalheTecnico: 'Sem eixo próximo.',
+    };
+  }
+
+  const distanciaMetros = Math.round(melhor.distKm * 1000);
+  if (melhor.distKm > DISTANCIA_MAXIMA_EIXO_KM) {
+    return {
+      rodovia: melhor.seg.rodovia,
+      trecho: melhor.seg.trecho,
+      codigoTrecho: melhor.seg.codigoTrecho,
+      kmInicial: melhor.seg.kmInicial,
+      kmFinal: melhor.seg.kmFinal,
+      extensao: melhor.seg.extensao,
+      situacao: melhor.seg.situacao,
+      kmCalculado: null,
+      estaca: 'Conferir KM',
+      distanciaMetros,
+      foraDoEixo: true,
+      fonte: 'Base local',
+      detalheTecnico: `Distância ${distanciaMetros} m > 350 m.`,
+    };
+  }
+
+  const prop =
+    melhor.seg.comprimentoGeometricoKm > 0
+      ? melhor.percorridoKm / melhor.seg.comprimentoGeometricoKm
+      : 0;
+  const kmIni = melhor.seg.kmInicial ?? obra.kmInicial;
+  const kmFim = melhor.seg.kmFinal ?? obra.kmFinal;
+  const kmCalculado = Number((kmIni + (kmFim - kmIni) * prop).toFixed(3));
+
+  return {
+    rodovia: melhor.seg.rodovia,
+    trecho: melhor.seg.trecho,
+    codigoTrecho: melhor.seg.codigoTrecho,
+    kmInicial: melhor.seg.kmInicial,
+    kmFinal: melhor.seg.kmFinal,
+    extensao: melhor.seg.extensao,
+    situacao: melhor.seg.situacao,
+    kmCalculado,
+    estaca: formatarEstacaRodoviaria(kmCalculado),
+    distanciaMetros,
+    foraDoEixo: false,
+    fonte: 'Base local',
+    detalheTecnico: `Distância ${distanciaMetros} m • Cód ${melhor.seg.codigoTrecho}.`,
+  };
+}
+
+async function consultarGeoSie(
+  lat: number,
+  lon: number,
+  rodovia: string,
+  cdTrecho: string,
+  baseLocal: BaseGeoSIESalva | null,
+  obra: ObraRodoviaria
+): Promise<ResultadoConsultaKM> {
+  const sgRodovia = formatarSiglaRodoviaApi(rodovia) || 'SC156';
+  const trechoParam = (cdTrecho || '1').trim();
+  const local = calcularFallbackBaseLocal(lat, lon, baseLocal, obra);
+
+  const rotaServidor =
+    `/api/trecho-km?lng=${encodeURIComponent(String(lon))}` +
+    `&lat=${encodeURIComponent(String(lat))}` +
+    `&sgRodovia=${encodeURIComponent(sgRodovia)}` +
+    `&cdTrecho=${encodeURIComponent(trechoParam)}`;
+
+  try {
+    const resp = await fetch(rotaServidor, { method: 'GET' });
+    if (!resp.ok) {
+      return {
+        ...local,
+        detalheTecnico: `Servidor /api/trecho-km (${resp.status}) • ${local.detalheTecnico}`,
+      };
+    }
+
+    const data = (await resp.json()) as {
+      SGRODOVIA?: string;
+      NMTRECHO?: string;
+      NMRODOVIA?: string;
+      NUKM?: string | number;
+    };
+
+    const nukm = parseNumeroFlex(data?.NUKM);
+    const nmTrecho = limparTextoApi(data?.NMTRECHO) || local.trecho;
+    const nmRodovia =
+      limparTextoApi(data?.NMRODOVIA) || limparTextoApi(data?.SGRODOVIA) || obra.rodovia;
+
+    if (nukm === null) {
+      return {
+        ...local,
+        rodovia: nmRodovia,
+        trecho: nmTrecho,
+        detalheTecnico: `Sem NUKM na resposta • ${local.detalheTecnico}`,
+      };
+    }
+
+    const kmArredondado = Number(nukm.toFixed(3));
+    return {
+      rodovia: nmRodovia,
+      trecho: nmTrecho,
+      codigoTrecho: trechoParam,
+      kmInicial: local.kmInicial,
+      kmFinal: local.kmFinal,
+      extensao: local.extensao,
+      situacao: local.situacao,
+      kmCalculado: kmArredondado,
+      estaca: formatarEstacaRodoviaria(kmArredondado),
+      distanciaMetros: local.distanciaMetros,
+      foraDoEixo: false,
+      fonte: 'API geo.sie (via /api/trecho-km)',
+      detalheTecnico: `NUKM=${data.NUKM} • sgRodovia=${sgRodovia} • cdTrecho=${trechoParam}`,
+    };
+  } catch {
+    return {
+      ...local,
+      detalheTecnico: `Sem /api/trecho-km disponível • ${local.detalheTecnico}`,
+    };
+  }
+}
+
+async function extrairGpsExif(file: File): Promise<{ lat: number; lon: number } | null> {
+  const buffer = await file.slice(0, 131072).arrayBuffer();
+  const view = new DataView(buffer);
+  if (view.byteLength < 4 || view.getUint16(0, false) !== 0xffd8) return null;
+
+  let offset = 2;
+  while (offset + 4 < view.byteLength) {
+    const marker = view.getUint16(offset, false);
+    offset += 2;
+
+    if (marker === 0xffe1) {
+      const header = new TextDecoder().decode(new Uint8Array(buffer, offset + 2, 4));
+      if (header !== 'Exif') return null;
+
+      const tiffStart = offset + 8;
+      const little = view.getUint16(tiffStart, false) === 0x4949;
+      const firstIfd = view.getUint32(tiffStart + 4, little);
+      const ifd0 = tiffStart + firstIfd;
+      const entries = view.getUint16(ifd0, little);
+
+      let gpsOffset: number | null = null;
+      for (let i = 0; i < entries; i++) {
+        const entry = ifd0 + 2 + i * 12;
+        if (view.getUint16(entry, little) === 0x8825) {
+          gpsOffset = tiffStart + view.getUint32(entry + 8, little);
+          break;
         }
       }
+      if (!gpsOffset) return null;
 
-      const firstLine =
-        segment.geometry.type === 'LineString'
-          ? segment.geometry.coordinates
-          : segment.geometry.coordinates[0] || [];
-      const firstCoord = firstLine[0] || [0, 0];
+      const lerRacionais = (valOffset: number): [number, number, number] => {
+        const arr: number[] = [];
+        for (let k = 0; k < 3; k++) {
+          const num = view.getUint32(valOffset + k * 8, little);
+          const den = view.getUint32(valOffset + k * 8 + 4, little);
+          arr.push(den ? num / den : 0);
+        }
+        return [arr[0], arr[1], arr[2]];
+      };
 
-      let midLat = firstCoord[1];
-      let midLng = firstCoord[0];
-      if (firstLine.length >= 2) {
-        const line = turf.lineString(firstLine);
-        const len = turf.length(line, { units: 'kilometers' });
-        const midPt = turf.along(line, len / 2, { units: 'kilometers' });
-        midLng = midPt.geometry.coordinates[0];
-        midLat = midPt.geometry.coordinates[1];
+      const gpsEntries = view.getUint16(gpsOffset, little);
+      let latRef = 'S';
+      let lonRef = 'W';
+      let latDms: [number, number, number] | null = null;
+      let lonDms: [number, number, number] | null = null;
+
+      for (let i = 0; i < gpsEntries; i++) {
+        const entry = gpsOffset + 2 + i * 12;
+        const tag = view.getUint16(entry, little);
+        const valOff = tiffStart + view.getUint32(entry + 8, little);
+        if (tag === 1) latRef = String.fromCharCode(view.getUint8(entry + 8));
+        if (tag === 2) latDms = lerRacionais(valOff);
+        if (tag === 3) lonRef = String.fromCharCode(view.getUint8(entry + 8));
+        if (tag === 4) lonDms = lerRacionais(valOff);
       }
 
-      setMatchedSegment({
-        segment,
-        distanceToLineMeters: Number.NaN,
-        distanceToStartKm: Number.NaN,
-        alongTrackKm: 0,
-        snappedLatLng: [midLat, midLng],
-      });
-    },
-    [gpsPosition]
-  );
+      if (!latDms || !lonDms) return null;
+      let lat = latDms[0] + latDms[1] / 60 + latDms[2] / 3600;
+      let lon = lonDms[0] + lonDms[1] / 60 + lonDms[2] / 3600;
+      if (latRef === 'S') lat *= -1;
+      if (lonRef === 'W') lon *= -1;
+      return { lat, lon };
+    }
 
-  const handleSaveVistoria = useCallback(async (report: VistoriaReport) => {
-    await saveVistoria(report);
-    setVistorias((prev) => {
-      const updated = [report, ...prev.filter((item) => item.id !== report.id)];
-      updated.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
-      return updated;
+    if ((marker & 0xff00) !== 0xff00) break;
+    offset += view.getUint16(offset, false);
+  }
+  return null;
+}
+
+function lerArquivoComoDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Falha ao ler imagem'));
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+export default function App() {
+  const [rota, setRota] = useState<RotaApp>('inicio');
+  const [drawerAberto, setDrawerAberto] = useState(false);
+  const [exportando, setExportando] = useState(false);
+  const [processandoLote, setProcessandoLote] = useState(false);
+  const inputRodoviaRef = useRef<HTMLInputElement | null>(null);
+
+  const [baseGeoSIE, setBaseGeoSIE] = useState<BaseGeoSIESalva | null>(null);
+  const [statusBase, setStatusBase] = useState('');
+  const [filtroBase, setFiltroBase] = useState('');
+  const [cdTrechoApi, setCdTrechoApi] = useState('1');
+
+  useEffect(() => {
+    carregarBaseGeoSIE().then((b) => {
+      if (b) setBaseGeoSIE(b);
     });
   }, []);
 
-  const handleDeleteVistoria = useCallback(async (id: string) => {
-    await deleteVistoria(id);
-    setVistorias((prev) => prev.filter((item) => item.id !== id));
-    setEditingVistoriaId((current) => (current === id ? null : current));
-  }, []);
+  const [obras, setObras] = useState<ObraRodoviaria[]>(() => {
+    try {
+      const s = localStorage.getItem(STORAGE_OBRAS);
+      if (s) return JSON.parse(s);
+    } catch {
+      // ignora
+    }
+    return OBRAS_INICIAIS;
+  });
 
-  const handleSaveObra = useCallback(async (obra: ObraRecord) => {
-    await saveObra(obra);
-    setObras((prev) => [obra, ...prev.filter((item) => item.id !== obra.id)]);
-  }, []);
+  const [ocorrencias, setOcorrencias] = useState<OcorrenciaVistoria[]>(() => {
+    try {
+      const s = localStorage.getItem(STORAGE_OCORRENCIAS);
+      if (s) return JSON.parse(s);
+    } catch {
+      // ignora
+    }
+    return [];
+  });
 
-  const handleDeleteObra = useCallback(
-    async (id: string) => {
-      await deleteObra(id);
-      setObras((prev) => prev.filter((item) => item.id !== id));
-      if (activeObraId === id) {
-        setActiveObraId(null);
-        saveActiveObraId(null);
-      }
-    },
-    [activeObraId]
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_OBRAS, JSON.stringify(obras));
+    } catch {
+      // ignora
+    }
+  }, [obras]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_OCORRENCIAS, JSON.stringify(ocorrencias));
+    } catch {
+      // ignora
+    }
+  }, [ocorrencias]);
+
+  const [obraAtivaId, setObraAtivaId] = useState<string>(
+    () => obras[0]?.id || 'obra-sc156-sao-domingos'
+  );
+  const [dataVistoria, setDataVistoria] = useState<string>(() => hojeIso());
+
+  const obraAtiva = useMemo(
+    () => obras.find((o) => o.id === obraAtivaId) || obras[0],
+    [obras, obraAtivaId]
   );
 
-  const handleSelectActiveObra = useCallback((id: string | null) => {
-    setActiveObraId(id);
-    saveActiveObraId(id);
-  }, []);
+  const [formRodovia, setFormRodovia] = useState('');
+  const [formTrecho, setFormTrecho] = useState('');
+  const [formContrato, setFormContrato] = useState('');
+  const [formContratada, setFormContratada] = useState('');
+  const [formKmIni, setFormKmIni] = useState('0');
+  const [formKmFim, setFormKmFim] = useState('10');
 
-  const handleContinueVistoria = useCallback((reportId: string) => {
-    setEditingVistoriaId(reportId);
-    setActiveTab('vistoria');
-  }, []);
+  const [coordTesteInput, setCoordTesteInput] = useState('-26.419130665056077, -52.53531722466062');
+  const [avisoSimulador, setAvisoSimulador] = useState('');
+  const [fichaGeoSieAtual, setFichaGeoSieAtual] = useState<ResultadoConsultaKM | null>(null);
 
-  const handleSavedNavigateToRecords = useCallback((openReportId?: string) => {
-    if (openReportId) {
-      setInitialSelectedReportId(openReportId);
+  const registrosDoDia = useMemo(
+    () =>
+      ocorrencias
+        .filter((r) => r.obraId === obraAtiva?.id && r.dataVistoria === dataVistoria)
+        .sort((a, b) => a.kmNumerico - b.kmNumerico),
+    [ocorrencias, obraAtiva?.id, dataVistoria]
+  );
+
+  const segmentosFiltrados = useMemo(() => {
+    if (!baseGeoSIE) return [];
+    const termo = normalizarTexto(filtroBase);
+    if (!termo) return baseGeoSIE.segmentos.slice(0, 60);
+    return baseGeoSIE.segmentos
+      .filter((s) =>
+        normalizarTexto(`${s.rodovia} ${s.trecho} ${s.codigoTrecho} ${s.situacao}`).includes(termo)
+      )
+      .slice(0, 60);
+  }, [baseGeoSIE, filtroBase]);
+
+  const selecionarObraEIniciarVistoria = (idObra: string) => {
+    if (!idObra) return;
+    setObraAtivaId(idObra);
+    setDataVistoria(hojeIso());
+    setFichaGeoSieAtual(null);
+    setAvisoSimulador('');
+    setRota('vistoria');
+    setDrawerAberto(false);
+  };
+
+  const abrirCadastroObra = () => {
+    setFormRodovia('');
+    setFormTrecho('');
+    setFormContrato('');
+    setFormContratada('');
+    setFormKmIni('0');
+    setFormKmFim('10');
+    setRota('obras');
+    setDrawerAberto(false);
+    setTimeout(() => inputRodoviaRef.current?.focus(), 60);
+  };
+
+  const handleCriarObra = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formRodovia.trim() || !formTrecho.trim()) return;
+    const nova: ObraRodoviaria = {
+      id: `obra-${Date.now()}`,
+      nomeObra: `${formRodovia.trim().toUpperCase()} — ${formTrecho.trim()}`,
+      rodovia: formRodovia.trim().toUpperCase(),
+      trecho: formTrecho.trim(),
+      contrato: formContrato.trim() || 'Sem contrato',
+      contratada: formContratada.trim() || 'Não informada',
+      fiscal: 'Eng. Jefferson Macedo',
+      kmInicial: parseFloat(formKmIni.replace(',', '.')) || 0,
+      kmFinal: parseFloat(formKmFim.replace(',', '.')) || 0,
+    };
+    setObras((prev) => [...prev, nova]);
+    selecionarObraEIniciarVistoria(nova.id);
+  };
+
+  const handleUploadBaseGeoSIE = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatusBase('');
+    try {
+      const salva = await processarArquivoGeoSIE(file);
+      setBaseGeoSIE(salva);
+      setStatusBase(
+        `Base local salva: "${salva.nomeArquivo}" (${salva.segmentos.length} trechos).`
+      );
+    } catch (err: any) {
+      setStatusBase(err?.message || 'Erro ao processar arquivo.');
+    } finally {
+      e.target.value = '';
     }
-    setActiveTab('registros');
-  }, []);
+  };
+
+  const handleProcessarFotosEmLote = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length || !obraAtiva) return;
+
+    setProcessandoLote(true);
+    try {
+      const novasOcorrencias: OcorrenciaVistoria[] = [];
+
+      for (const file of files) {
+        const [dataUrl, gps] = await Promise.all([
+          lerArquivoComoDataUrl(file),
+          extrairGpsExif(file),
+        ]);
+
+        let kmNum = obraAtiva.kmInicial;
+        let estaca = formatarEstacaRodoviaria(kmNum);
+        let coordStr = 'Sem GPS EXIF';
+        let rodoviaSeg = obraAtiva.rodovia;
+        let trechoSeg = obraAtiva.trecho;
+        let codTrecho = cdTrechoApi || '1';
+        let situacaoSeg = '-';
+        let distEixo: number | null = null;
+        let foraDoEixo = true;
+        let fonteKM = 'Sem GPS EXIF';
+
+        if (gps) {
+          coordStr = `${gps.lat.toFixed(6)}, ${gps.lon.toFixed(6)}`;
+          const res = await consultarGeoSie(
+            gps.lat,
+            gps.lon,
+            obraAtiva.rodovia,
+            cdTrechoApi,
+            baseGeoSIE,
+            obraAtiva
+          );
+
+          rodoviaSeg = res.rodovia;
+          trechoSeg = res.trecho;
+          codTrecho = res.codigoTrecho;
+          situacaoSeg = res.situacao;
+          distEixo = res.distanciaMetros;
+          foraDoEixo = res.foraDoEixo;
+          fonteKM = res.fonte;
+
+          if (!res.foraDoEixo && res.kmCalculado !== null) {
+            kmNum = res.kmCalculado;
+            estaca = res.estaca;
+          } else {
+            estaca = 'Conferir KM';
+          }
+
+          setFichaGeoSieAtual(res);
+        }
+
+        novasOcorrencias.push({
+          id: `oc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          obraId: obraAtiva.id,
+          dataVistoria,
+          src: dataUrl,
+          kmNumerico: kmNum,
+          kmEstaca: estaca,
+          status: 'Em Execução',
+          coordenadas: coordStr,
+          observacao: '',
+          rodovia: rodoviaSeg,
+          trechoGeoSie: trechoSeg,
+          codigoTrecho: codTrecho,
+          situacaoTrecho: situacaoSeg,
+          distanciaEixoMetros: distEixo,
+          foraDoEixo,
+          fonteKM,
+        });
+      }
+
+      setOcorrencias((prev) => [...prev, ...novasOcorrencias]);
+    } finally {
+      setProcessandoLote(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleSimularCoordenadaGeoSIE = async () => {
+    setAvisoSimulador('');
+    if (!obraAtiva) return;
+
+    const par = parsearParCoordenadas(coordTesteInput);
+    if (!par) {
+      setAvisoSimulador('Formato inválido. Use decimal (-26.419130, -52.535317) ou GMS.');
+      return;
+    }
+
+    const res = await consultarGeoSie(
+      par.lat,
+      par.lon,
+      obraAtiva.rodovia,
+      cdTrechoApi,
+      baseGeoSIE,
+      obraAtiva
+    );
+    setFichaGeoSieAtual(res);
+  };
+
+  const atualizarOcorrencia = (id: string, patch: Partial<OcorrenciaVistoria>) => {
+    setOcorrencias((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
+  };
+
+  const handleExportarWord = async () => {
+    if (!obraAtiva || registrosDoDia.length === 0) return;
+    setExportando(true);
+    try {
+      const corridos: TextoCorridoDocx[] = registrosDoDia.map((r) => ({
+        kmNumerico: r.kmNumerico,
+        kmEstaca: r.kmEstaca,
+        texto: r.observacao || 'Registro fotográfico de acompanhamento da obra.',
+      }));
+
+      await exportarDocxRelatorio({
+        rodovia: obraAtiva.rodovia,
+        trecho: obraAtiva.trecho,
+        contrato: obraAtiva.contrato,
+        contratada: obraAtiva.contratada,
+        fiscal: obraAtiva.fiscal,
+        dataRelatorio: formatarDataBr(dataVistoria),
+        textosCorridos: corridos,
+        fotos: registrosDoDia.map((r) => ({
+          ...r,
+          observacao: r.observacao || 'Registro fotográfico de acompanhamento da obra.',
+        })),
+      });
+    } finally {
+      setExportando(false);
+    }
+  };
 
   return (
-    <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-950">
-      {/* Compact High-Contrast Top Header */}
-      <header className="no-print z-30 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-slate-300 bg-white px-3 sm:px-6">
-        <span className="font-display truncate text-sm font-extrabold tracking-tight text-slate-950 sm:text-lg whitespace-nowrap">
-          Diário de Obra &amp; Vistoria
-        </span>
+    <div className="min-h-screen bg-slate-100 text-slate-800 flex flex-col lg:flex-row">
+      <header className="lg:hidden sticky top-0 z-30 h-16 px-4 bg-white border-b border-slate-200 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setDrawerAberto(true)}
+            className="p-2 rounded-xl bg-slate-100 border border-slate-200 text-slate-800"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <div>
+            <p className="text-[10px] font-mono font-bold uppercase tracking-widest text-amber-700">
+              Rodovias SC • geo.sie
+            </p>
+            <h1 className="text-sm font-bold text-slate-900">Diário & Vistoria</h1>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={abrirCadastroObra}
+          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs"
+        >
+          <Plus className="w-3.5 h-3.5" /> Nova Obra
+        </button>
+      </header>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          {obras.length > 0 && (
-            <select
-              value={activeObraId || ''}
-              onChange={(e) => handleSelectActiveObra(e.target.value || null)}
-              aria-label="Obra Ativa selecionada"
-              className="max-w-[165px] sm:max-w-[260px] truncate rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-950 focus:border-slate-950 focus:outline-none"
+      {drawerAberto && (
+        <div
+          onClick={() => setDrawerAberto(false)}
+          className="fixed inset-0 z-40 bg-slate-900/40 lg:hidden"
+        />
+      )}
+
+      <aside
+        className={`fixed lg:sticky top-0 left-0 z-50 h-screen w-72 shrink-0 bg-white border-r border-slate-200 flex flex-col justify-between transition-transform ${
+          drawerAberto ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
+        <div>
+          <div className="h-20 px-5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center">
+                <Compass className="w-5 h-5" />
+              </div>
+              <div>
+                <p className="text-[10px] font-mono font-bold uppercase tracking-widest text-amber-700">
+                  Rodovias SC
+                </p>
+                <span className="font-bold text-sm text-slate-900">Diário & Vistoria</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDrawerAberto(false)}
+              className="lg:hidden p-1.5 rounded-lg text-slate-500"
             >
-              <option value="">Obra Ativa: Nenhuma</option>
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="p-4 border-b border-slate-200 bg-slate-50/70 space-y-2.5">
+            <label
+              htmlFor="select-obra-ativa"
+              className="block text-[11px] font-mono font-semibold uppercase text-slate-500"
+            >
+              Obra (Vistoria de Hoje)
+            </label>
+            <select
+              id="select-obra-ativa"
+              value={obraAtiva?.id || ''}
+              onChange={(e) => selecionarObraEIniciarVistoria(e.target.value)}
+              className="w-full rounded-xl bg-white border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-900"
+            >
               {obras.map((o) => (
                 <option key={o.id} value={o.id}>
-                  Obra Ativa: {o.rodovia ? `${o.rodovia} · ` : ''}
-                  {o.nome}
+                  {o.rodovia} — {o.trecho}
                 </option>
               ))}
             </select>
-          )}
 
-          {!isOnline && (
-            <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-800 whitespace-nowrap">
-              <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Offline</span>
-            </span>
-          )}
+            <button
+              type="button"
+              onClick={abrirCadastroObra}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Cadastrar Nova Obra
+            </button>
+          </div>
 
-          <PWAInstallButton />
+          <nav className="p-3 space-y-1">
+            {[
+              { id: 'inicio' as const, label: 'Início', icon: <LayoutDashboard className="w-4 h-4" /> },
+              {
+                id: 'vistoria' as const,
+                label: 'Vistoria do Dia',
+                icon: <FileText className="w-4 h-4" />,
+                badge: registrosDoDia.length,
+              },
+              {
+                id: 'historico' as const,
+                label: 'Registros Salvos',
+                icon: <Layers className="w-4 h-4" />,
+                badge: ocorrencias.length,
+              },
+              {
+                id: 'obras' as const,
+                label: 'Obras',
+                icon: <HardHat className="w-4 h-4" />,
+                badge: obras.length,
+              },
+              {
+                id: 'base-geosie' as const,
+                label: 'Base geo.sie',
+                icon: <MapIcon className="w-4 h-4" />,
+                badge: baseGeoSIE?.segmentos.length ?? 0,
+              },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setRota(item.id);
+                  setDrawerAberto(false);
+                }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm cursor-pointer ${
+                  rota === item.id
+                    ? 'bg-slate-900 text-white font-semibold'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  {item.icon}
+                  {item.label}
+                </span>
+                {item.badge !== undefined && (
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 font-bold">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
         </div>
-      </header>
 
-      {/* Main Content Area */}
-      <main className="relative flex-1 overflow-hidden">
-        {/* Keep MapTab mounted so Leaflet tiles, zoom & position persist seamlessly */}
-        <div className={activeTab === 'mapa' ? 'h-full w-full' : 'hidden h-full w-full'}>
-          <MapTab
-            segments={segments}
-            obras={obras}
-            activeObraId={activeObraId}
-            focusObraTrigger={focusObraTrigger}
-            networkFileName={networkFileName}
-            gpsPosition={gpsPosition}
-            matchedSegment={matchedSegment}
-            vistorias={flattenedMapVistorias}
-            onLoadNetwork={handleLoadNetwork}
-            onUpdatePosition={handleUpdatePosition}
-            onSelectManualSegment={handleSelectManualSegment}
-            onSelectActiveObra={handleSelectActiveObra}
-            onClearSelection={() => setMatchedSegment(null)}
-            onStartInspectionForSegment={() => setActiveTab('vistoria')}
-          />
+        <div className="p-4 border-t border-slate-200 bg-slate-50 text-[11px] font-mono text-slate-500">
+          /api/trecho-km + Base local
         </div>
+      </aside>
 
-        {activeTab === 'obras' && (
-          <ObrasTab
-            obras={obras}
-            activeObraId={activeObraId}
-            networkSegments={segments}
-            onSaveObra={handleSaveObra}
-            onDeleteObra={handleDeleteObra}
-            onSelectActiveObra={handleSelectActiveObra}
-            onStartInspectionForObra={(id) => {
-              handleSelectActiveObra(id);
-              setEditingVistoriaId(null);
-              setActiveTab('vistoria');
-            }}
-            onViewObraOnMap={(id) => {
-              handleSelectActiveObra(id);
-              setFocusObraTrigger((c) => c + 1);
-              setActiveTab('mapa');
-            }}
-            onRefreshAfterImport={(importedActiveId) =>
-              hydrateAll(importedActiveId ?? undefined)
-            }
-          />
+      <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto w-full space-y-6">
+        {rota === 'inicio' && obraAtiva && (
+          <section className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+              <MapPin className="w-3.5 h-3.5" /> geo.sie (NUKM • NMTRECHO • NMRODOVIA)
+            </div>
+            <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
+              Escolha uma obra para iniciar a vistoria de hoje ({formatarDataBr(hojeIso())})
+            </h2>
+            <select
+              value=""
+              onChange={(e) => selecionarObraEIniciarVistoria(e.target.value)}
+              className="w-full rounded-xl bg-slate-50 border border-slate-300 px-4 py-3 text-sm font-semibold text-slate-900 cursor-pointer"
+            >
+              <option value="" disabled>
+                Selecione uma obra cadastrada...
+              </option>
+              {obras.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.rodovia} — {o.trecho}
+                </option>
+              ))}
+            </select>
+          </section>
         )}
 
-        {activeTab === 'vistoria' && (
-          <InspectionFormTab
-            gpsPosition={gpsPosition}
-            matchedSegment={matchedSegment}
-            segments={segments}
-            obras={obras}
-            activeObraId={activeObraId}
-            vistorias={vistorias}
-            editingVistoriaId={editingVistoriaId}
-            onSaveVistoria={handleSaveVistoria}
-            onUpdatePosition={handleUpdatePosition}
-            onSavedNavigateToRecords={handleSavedNavigateToRecords}
-            onClearEditingVistoria={() => setEditingVistoriaId(null)}
-          />
+        {rota === 'obras' && (
+          <form
+            onSubmit={handleCriarObra}
+            className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs"
+          >
+            <h2 className="text-lg font-bold text-slate-900">Cadastrar Nova Obra</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <input
+                ref={inputRodoviaRef}
+                type="text"
+                required
+                value={formRodovia}
+                onChange={(e) => setFormRodovia(e.target.value)}
+                placeholder="Rodovia (ex.: SC-156)"
+                className="rounded-xl bg-slate-50 border border-slate-300 px-3 py-2 text-xs font-mono"
+              />
+              <input
+                type="text"
+                required
+                value={formTrecho}
+                onChange={(e) => setFormTrecho(e.target.value)}
+                placeholder="Trecho"
+                className="sm:col-span-2 rounded-xl bg-slate-50 border border-slate-300 px-3 py-2 text-xs"
+              />
+              <input
+                type="text"
+                value={formContrato}
+                onChange={(e) => setFormContrato(e.target.value)}
+                placeholder="Contrato"
+                className="rounded-xl bg-slate-50 border border-slate-300 px-3 py-2 text-xs font-mono"
+              />
+              <input
+                type="text"
+                value={formContratada}
+                onChange={(e) => setFormContratada(e.target.value)}
+                placeholder="Contratada"
+                className="rounded-xl bg-slate-50 border border-slate-300 px-3 py-2 text-xs"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={formKmIni}
+                  onChange={(e) => setFormKmIni(e.target.value)}
+                  placeholder="KM Inicial"
+                  className="w-1/2 rounded-xl bg-slate-50 border border-slate-300 px-3 py-2 text-xs font-mono"
+                />
+                <input
+                  type="text"
+                  value={formKmFim}
+                  onChange={(e) => setFormKmFim(e.target.value)}
+                  placeholder="KM Final"
+                  className="w-1/2 rounded-xl bg-slate-50 border border-slate-300 px-3 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Salvar e Iniciar Vistoria
+              </button>
+            </div>
+          </form>
         )}
 
-        {activeTab === 'registros' && (
-          <RecordsTab
-            vistorias={vistorias}
-            obras={obras}
-            activeObraId={activeObraId}
-            networkFileName={networkFileName}
-            initialSelectedReportId={initialSelectedReportId}
-            onClearInitialSelectedReport={() => setInitialSelectedReportId(null)}
-            onSaveVistoria={handleSaveVistoria}
-            onDeleteVistoria={handleDeleteVistoria}
-            onContinueVistoria={handleContinueVistoria}
-            onGoToNewInspection={() => {
-              setEditingVistoriaId(null);
-              setActiveTab('vistoria');
-            }}
-          />
+        {rota === 'base-geosie' && (
+          <section className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Base Local geo.sie</h2>
+                <p className="text-xs text-slate-500">
+                  Fallback local para trechos sem sinal ou quando o servidor não responder.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs cursor-pointer">
+                <Upload className="w-4 h-4" /> Carregar Camada
+                <input
+                  type="file"
+                  accept=".geojson,.json,.kmz,.kml"
+                  onChange={handleUploadBaseGeoSIE}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {statusBase && (
+              <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs font-medium text-emerald-800 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                {statusBase}
+              </div>
+            )}
+
+            {baseGeoSIE && (
+              <>
+                <input
+                  type="text"
+                  value={filtroBase}
+                  onChange={(e) => setFiltroBase(e.target.value)}
+                  placeholder="Filtrar por rodovia ou trecho..."
+                  className="w-full rounded-xl bg-slate-50 border border-slate-300 px-3.5 py-2 text-xs"
+                />
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-96 overflow-y-auto">
+                  {segmentosFiltrados.map((s) => (
+                    <div
+                      key={s.id}
+                      className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs space-y-1"
+                    >
+                      <div className="flex justify-between font-mono font-bold">
+                        <span className="text-amber-800">{s.rodovia}</span>
+                        <span className="text-slate-600">
+                          KM {s.kmInicial?.toFixed(3) ?? '-'} → {s.kmFinal?.toFixed(3) ?? '-'}
+                        </span>
+                      </div>
+                      <p className="font-semibold text-slate-900">{s.trecho}</p>
+                      <p className="font-mono text-[11px] text-slate-500">
+                        Cód: {s.codigoTrecho} • Situação: {s.situacao}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
+        {rota === 'historico' && (
+          <section className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs">
+            <h2 className="text-lg font-bold text-slate-900">
+              Registros Salvos ({ocorrencias.length})
+            </h2>
+            {ocorrencias.length === 0 ? (
+              <p className="text-xs text-slate-500">Nenhuma ocorrência salva ainda.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {ocorrencias.map((oc) => (
+                  <div
+                    key={oc.id}
+                    className="rounded-xl bg-slate-50 border border-slate-200 p-3 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={oc.src}
+                        alt={oc.kmEstaca}
+                        className="w-14 h-14 rounded-lg object-cover border border-slate-200 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="font-mono font-bold text-amber-800">
+                          {oc.rodovia} • {oc.kmEstaca} ({formatarDataBr(oc.dataVistoria)})
+                        </p>
+                        <p className="text-slate-700 truncate">{oc.trechoGeoSie}</p>
+                        <p className="text-slate-500 truncate">{oc.observacao || 'Sem legenda'}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOcorrencias((prev) => prev.filter((item) => item.id !== oc.id))
+                      }
+                      className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {rota === 'vistoria' && obraAtiva && (
+          <div className="space-y-6">
+            <section className="rounded-2xl bg-white border border-slate-300 overflow-hidden shadow-2xs">
+              <div className="bg-slate-900 text-white px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-mono uppercase tracking-widest text-amber-400">
+                    Governo de Santa Catarina • SIE/SC
+                  </p>
+                  <p className="text-xs text-slate-300">
+                    Vistoria do Dia: {formatarDataBr(dataVistoria)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={exportando || registrosDoDia.length === 0}
+                  onClick={handleExportarWord}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  {exportando ? 'Gerando .docx...' : 'Exportar Word (.docx)'}
+                </button>
+              </div>
+              <div className="p-5 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <span className="text-slate-500 font-mono block">RODOVIA / TRECHO</span>
+                  <strong className="text-slate-900">
+                    {obraAtiva.rodovia} — {obraAtiva.trecho}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 font-mono block">CONTRATO / CONTRATADA</span>
+                  <strong className="text-slate-900">
+                    {obraAtiva.contrato} • {obraAtiva.contratada}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 font-mono block">FISCALIZAÇÃO</span>
+                  <strong className="text-slate-900">{obraAtiva.fiscal}</strong>
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 space-y-4 shadow-2xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                <div>
+                  <h3 className="text-sm font-mono font-bold uppercase text-slate-900">
+                    Fotos e Consulta geo.sie
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Lê GPS EXIF das fotos, consulta <code>trecho_km.php</code> e preenche a estaca.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 text-xs font-mono">
+                  <span className="text-slate-500">cdTrecho:</span>
+                  <input
+                    type="text"
+                    value={cdTrechoApi}
+                    onChange={(e) => setCdTrechoApi(e.target.value)}
+                    className="w-20 rounded-lg bg-slate-50 border border-slate-300 px-2 py-1 text-center font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+                <div className="md:col-span-6 rounded-xl bg-slate-50 border-2 border-dashed border-slate-300 p-5 flex flex-col items-center justify-center text-center gap-2.5">
+                  <ImageIcon className="w-7 h-7 text-amber-600" />
+                  <p className="text-xs font-semibold text-slate-800">
+                    {processandoLote
+                      ? 'Lendo GPS EXIF e consultando NUKM...'
+                      : 'Selecione uma ou várias fotos da vistoria'}
+                  </p>
+                  <label className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold cursor-pointer">
+                    <Camera className="w-4 h-4" /> Selecionar Fotos
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handleProcessarFotosEmLote}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                <div className="md:col-span-6 rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
+                  <label className="block text-[11px] font-mono font-bold uppercase text-slate-600">
+                    Conferir Coordenada (LAT, LON ou GMS)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={coordTesteInput}
+                      onChange={(e) => setCoordTesteInput(e.target.value)}
+                      placeholder="-26.419130, -52.535317"
+                      className="flex-1 rounded-xl bg-white border border-slate-300 px-3 py-2 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSimularCoordenadaGeoSIE}
+                      className="px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
+                    >
+                      Consultar
+                    </button>
+                  </div>
+                  {avisoSimulador ? (
+                    <p className="text-[11px] text-rose-600 font-medium flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {avisoSimulador}
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-slate-500 font-mono">
+                      sgRodovia={formatarSiglaRodoviaApi(obraAtiva.rodovia) || 'SC156'} • cdTrecho=
+                      {cdTrechoApi || '1'}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {fichaGeoSieAtual && (
+                <div
+                  className={`rounded-xl border overflow-hidden ${
+                    fichaGeoSieAtual.foraDoEixo
+                      ? 'border-rose-300 bg-rose-50/40'
+                      : 'border-slate-300 bg-white'
+                  }`}
+                >
+                  <div className="bg-slate-100 px-4 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900">
+                      Retorno • {fichaGeoSieAtual.fonte}
+                    </span>
+                    {fichaGeoSieAtual.foraDoEixo ? (
+                      <span className="font-mono text-xs font-bold text-rose-700">
+                        Conferir KM
+                      </span>
+                    ) : (
+                      <span className="font-mono text-xs font-bold text-amber-800">
+                        NUKM {fichaGeoSieAtual.kmCalculado?.toFixed(3)} ({fichaGeoSieAtual.estaca})
+                      </span>
+                    )}
+                  </div>
+                  <div className="p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div>
+                      <span className="text-slate-500 font-mono block">NMRODOVIA</span>
+                      <strong>{fichaGeoSieAtual.rodovia}</strong>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <span className="text-slate-500 font-mono block">NMTRECHO</span>
+                      <strong>{fichaGeoSieAtual.trecho}</strong>
+                    </div>
+                    <div className="sm:col-span-3">
+                      <span className="text-slate-500 font-mono block">DETALHE</span>
+                      <span className="font-mono text-[11px] text-slate-700">
+                        {fichaGeoSieAtual.detalheTecnico}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-2xs">
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                <h3 className="text-sm font-mono font-bold uppercase text-slate-900">
+                  Ocorrências da Vistoria • 2 Colunas (5,5 × 7,5 cm no .docx)
+                </h3>
+                <span className="text-xs font-mono text-slate-500">
+                  {registrosDoDia.length} foto(s)
+                </span>
+              </div>
+
+              {registrosDoDia.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4 text-center">
+                  Nenhuma foto adicionada nesta vistoria ainda.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {registrosDoDia.map((foto) => (
+                    <article
+                      key={foto.id}
+                      className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2.5 py-1 rounded-lg font-mono text-xs font-bold ${
+                              foto.foraDoEixo
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {foto.kmEstaca}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            {foto.rodovia} {foto.fonteKM ? `• ${foto.fonteKM}` : ''}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOcorrencias((prev) => prev.filter((item) => item.id !== foto.id))
+                          }
+                          className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="flex justify-center bg-white rounded-lg p-2 border border-slate-200">
+                        <img
+                          src={foto.src}
+                          alt={foto.kmEstaca}
+                          className="max-h-56 w-auto object-contain rounded-md"
+                        />
+                      </div>
+
+                      <div className="text-[11px] font-mono text-center text-slate-500 space-y-0.5">
+                        <div>{foto.coordenadas}</div>
+                        <div className="truncate">{foto.trechoGeoSie}</div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-mono text-slate-500">
+                            KM Decimal (NUKM)
+                          </label>
+                          <input
+                            type="text"
+                            value={foto.kmNumerico.toFixed(3)}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value.replace(',', '.'));
+                              if (!Number.isNaN(v)) {
+                                atualizarOcorrencia(foto.id, {
+                                  kmNumerico: v,
+                                  kmEstaca: formatarEstacaRodoviaria(v),
+                                  foraDoEixo: false,
+                                });
+                              }
+                            }}
+                            className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-mono text-slate-500">
+                            Estaca
+                          </label>
+                          <input
+                            type="text"
+                            value={foto.kmEstaca}
+                            onChange={(e) =>
+                              atualizarOcorrencia(foto.id, {
+                                kmEstaca: e.target.value,
+                                foraDoEixo: false,
+                              })
+                            }
+                            className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono font-bold"
+                          />
+                        </div>
+                      </div>
+
+                      <textarea
+                        rows={2}
+                        value={foto.observacao}
+                        onChange={(e) =>
+                          atualizarOcorrencia(foto.id, { observacao: e.target.value })
+                        }
+                        placeholder="Digite a legenda desta fotografia..."
+                        className="w-full rounded-lg bg-white border border-slate-300 p-2 text-xs text-slate-800"
+                      />
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-2xs">
+              <h3 className="text-sm font-mono font-bold uppercase text-slate-900 border-b border-slate-200 pb-2">
+                Relatório Técnico Corrido ({registrosDoDia.length})
+              </h3>
+              {registrosDoDia.map((r) => (
+                <p
+                  key={r.id}
+                  className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs sm:text-sm"
+                >
+                  <strong className="font-mono text-amber-800">{r.kmEstaca}:</strong>{' '}
+                  {r.observacao || 'Registro fotográfico de acompanhamento da obra.'}
+                </p>
+              ))}
+            </section>
+          </div>
         )}
       </main>
-
-      {/* Bottom 4-Tab Thumb Navigation Bar */}
-      <nav
-        aria-label="Navegação principal"
-        className="no-print pb-safe z-40 shrink-0 border-t-2 border-slate-300 bg-white shadow-[0_-4px_16px_rgba(15,23,42,0.06)]"
-      >
-        <div className="mx-auto grid h-[68px] max-w-4xl grid-cols-4">
-          <button
-            type="button"
-            onClick={() => setActiveTab('mapa')}
-            aria-current={activeTab === 'mapa' ? 'page' : undefined}
-            className={`flex flex-col items-center justify-center gap-1 transition-colors active:bg-slate-100 ${
-              activeTab === 'mapa'
-                ? 'bg-slate-950 text-white'
-                : 'text-slate-700 hover:bg-slate-50 hover:text-slate-950'
-            }`}
-          >
-            <MapIcon
-              className={`h-5 w-5 sm:h-6 sm:w-6 ${
-                activeTab === 'mapa' ? 'text-amber-400' : 'text-slate-600'
-              }`}
-              aria-hidden="true"
-            />
-            <span className="text-[11px] font-bold tracking-tight sm:text-xs whitespace-nowrap">
-              Mapa
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('obras')}
-            aria-current={activeTab === 'obras' ? 'page' : undefined}
-            className={`flex flex-col items-center justify-center gap-1 border-l border-slate-200 transition-colors active:bg-slate-100 ${
-              activeTab === 'obras'
-                ? 'bg-slate-950 text-white'
-                : 'text-slate-700 hover:bg-slate-50 hover:text-slate-950'
-            }`}
-          >
-            <Building2
-              className={`h-5 w-5 sm:h-6 sm:w-6 ${
-                activeTab === 'obras' ? 'text-amber-400' : 'text-slate-600'
-              }`}
-              aria-hidden="true"
-            />
-            <span className="font-mono-tabular text-[11px] font-bold tracking-tight sm:text-xs whitespace-nowrap">
-              Obras{obras.length > 0 ? ` (${obras.length})` : ''}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('vistoria')}
-            aria-current={activeTab === 'vistoria' ? 'page' : undefined}
-            className={`flex flex-col items-center justify-center gap-1 border-x border-slate-200 transition-colors active:bg-slate-100 ${
-              activeTab === 'vistoria'
-                ? 'bg-amber-600 text-white'
-                : 'text-slate-900 hover:bg-amber-50'
-            }`}
-          >
-            <PlusCircle
-              className={`h-5 w-5 sm:h-6 sm:w-6 ${
-                activeTab === 'vistoria' ? 'text-white' : 'text-amber-600'
-              }`}
-              aria-hidden="true"
-            />
-            <span className="text-[11px] font-bold tracking-tight sm:text-xs whitespace-nowrap">
-              Vistoria (+)
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('registros')}
-            aria-current={activeTab === 'registros' ? 'page' : undefined}
-            className={`flex flex-col items-center justify-center gap-1 transition-colors active:bg-slate-100 ${
-              activeTab === 'registros'
-                ? 'bg-slate-950 text-white'
-                : 'text-slate-700 hover:bg-slate-50 hover:text-slate-950'
-            }`}
-          >
-            <ClipboardList
-              className={`h-5 w-5 sm:h-6 sm:w-6 ${
-                activeTab === 'registros' ? 'text-amber-400' : 'text-slate-600'
-              }`}
-              aria-hidden="true"
-            />
-            <span className="font-mono-tabular text-[11px] font-bold tracking-tight sm:text-xs whitespace-nowrap">
-              Registros{vistorias.length > 0 ? ` (${vistorias.length})` : ''}
-            </span>
-          </button>
-        </div>
-      </nav>
     </div>
   );
 }
