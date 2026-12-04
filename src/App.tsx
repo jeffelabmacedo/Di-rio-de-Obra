@@ -35,7 +35,6 @@ interface SegmentoGeoSIE {
   situacao: string;
   tipoPavimento: string;
   coordenadas: [number, number][];
-  comprimentoGeometricoKm: number;
 }
 
 interface BaseGeoSIESalva {
@@ -68,7 +67,7 @@ interface OcorrenciaVistoria extends FotoRegistroDocx {
   fonteKM?: string;
 }
 
-interface ResultadoLocalizadorKM {
+interface ResultadoLocalizacaoKMZ {
   rodovia: string;
   trecho: string;
   codigoTrecho: string;
@@ -76,8 +75,6 @@ interface ResultadoLocalizadorKM {
   kmFinal: number | null;
   extensao: number | null;
   situacao: string;
-  kmCalculado: number | null;
-  estaca: string;
   distanciaMetros: number | null;
   foraDoEixo: boolean;
   fonte: string;
@@ -178,14 +175,6 @@ function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): nu
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-function calcularComprimentoKm(coords: [number, number][]): number {
-  let total = 0;
-  for (let i = 1; i < coords.length; i++) {
-    total += haversineKm(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1]);
-  }
-  return total;
 }
 
 function parsearCoordenadaUnica(parte: string): number | null {
@@ -421,7 +410,6 @@ function parsearGeoJsonGeoSIE(texto: string): SegmentoGeoSIE[] {
         id: `geosie-gj-${idx}-${lIdx}-${Date.now()}`,
         ...attrs,
         coordenadas: coords,
-        comprimentoGeometricoKm: calcularComprimentoKm(coords),
       });
     });
   });
@@ -480,7 +468,6 @@ async function processarArquivoGeoSIE(file: File): Promise<BaseGeoSIESalva> {
           id: `geosie-kml-${idx}-${lIdx}-${Date.now()}`,
           ...attrs,
           coordenadas: coords,
-          comprimentoGeometricoKm: calcularComprimentoKm(coords),
         });
       });
     });
@@ -499,15 +486,14 @@ async function processarArquivoGeoSIE(file: File): Promise<BaseGeoSIESalva> {
   return base;
 }
 
-function buscarMaisProximoNaLista(
+function buscarTrechoMaisProximo(
   lat: number,
   lon: number,
   lista: SegmentoGeoSIE[]
-): { seg: SegmentoGeoSIE; distKm: number; percorridoKm: number } | null {
-  let melhor: { seg: SegmentoGeoSIE; distKm: number; percorridoKm: number } | null = null;
+): { seg: SegmentoGeoSIE; distKm: number } | null {
+  let melhor: { seg: SegmentoGeoSIE; distKm: number } | null = null;
 
   for (const seg of lista) {
-    let acumulado = 0;
     for (let i = 1; i < seg.coordenadas.length; i++) {
       const [ax, ay] = seg.coordenadas[i - 1];
       const [bx, by] = seg.coordenadas[i];
@@ -520,40 +506,35 @@ function buscarMaisProximoNaLista(
       const projLon = ax + t * dx;
       const projLat = ay + t * dy;
       const distPontoKm = haversineKm(lon, lat, projLon, projLat);
-      const distTrechoKm = haversineKm(ax, ay, bx, by);
-      const percorrido = acumulado + distTrechoKm * t;
 
       if (!melhor || distPontoKm < melhor.distKm) {
-        melhor = { seg, distKm: distPontoKm, percorridoKm: percorrido };
+        melhor = { seg, distKm: distPontoKm };
       }
-      acumulado += distTrechoKm;
     }
   }
 
   return melhor;
 }
 
-function localizarNaBaseLocal(
+function consultarOndeCaiuNoKmz(
   lat: number,
   lon: number,
   base: BaseGeoSIESalva | null,
   obra: ObraRodoviaria
-): ResultadoLocalizadorKM {
+): ResultadoLocalizacaoKMZ {
   if (!base || !base.segmentos.length) {
     return {
       rodovia: obra.rodovia,
       trecho: obra.trecho,
       codigoTrecho: '-',
-      kmInicial: obra.kmInicial,
-      kmFinal: obra.kmFinal,
+      kmInicial: null,
+      kmFinal: null,
       extensao: null,
       situacao: '-',
-      kmCalculado: null,
-      estaca: 'Conferir KM',
       distanciaMetros: null,
       foraDoEixo: true,
-      fonte: 'Base local vazia',
-      detalheTecnico: 'Carregue o KMZ / KML / GeoJSON na aba Base Local para localizar automaticamente.',
+      fonte: 'KMZ não carregado',
+      detalheTecnico: 'Carregue o seu KMZ na aba Base Local (KMZ/KML) para identificar o trecho.',
       lat,
       lon,
     };
@@ -564,85 +545,46 @@ function localizarNaBaseLocal(
     normalizarTexto(s.rodovia).includes(rodoviaAlvo)
   );
   const melhor =
-    buscarMaisProximoNaLista(lat, lon, porRodovia.length > 0 ? porRodovia : base.segmentos) ||
-    buscarMaisProximoNaLista(lat, lon, base.segmentos);
+    buscarTrechoMaisProximo(lat, lon, porRodovia.length > 0 ? porRodovia : base.segmentos) ||
+    buscarTrechoMaisProximo(lat, lon, base.segmentos);
 
   if (!melhor) {
     return {
       rodovia: obra.rodovia,
       trecho: obra.trecho,
       codigoTrecho: '-',
-      kmInicial: obra.kmInicial,
-      kmFinal: obra.kmFinal,
+      kmInicial: null,
+      kmFinal: null,
       extensao: null,
       situacao: '-',
-      kmCalculado: null,
-      estaca: 'Conferir KM',
       distanciaMetros: null,
       foraDoEixo: true,
-      fonte: 'Localizador (Base local)',
-      detalheTecnico: 'Nenhum eixo encontrado na base local para a coordenada.',
+      fonte: 'Base KMZ',
+      detalheTecnico: 'Nenhum trecho encontrado próximo a essa coordenada no KMZ.',
       lat,
       lon,
     };
   }
 
   const distanciaMetros = Math.round(melhor.distKm * 1000);
-  if (melhor.distKm > DISTANCIA_MAXIMA_EIXO_KM) {
-    return {
-      rodovia: melhor.seg.rodovia,
-      trecho: melhor.seg.trecho,
-      codigoTrecho: melhor.seg.codigoTrecho,
-      kmInicial: melhor.seg.kmInicial,
-      kmFinal: melhor.seg.kmFinal,
-      extensao: melhor.seg.extensao,
-      situacao: melhor.seg.situacao,
-      kmCalculado: null,
-      estaca: 'Conferir KM',
-      distanciaMetros,
-      foraDoEixo: true,
-      fonte: 'Localizador (Base local)',
-      detalheTecnico: `Distância ${distanciaMetros} m do eixo (> 800 m). Ajuste no cartão se necessário.`,
-      lat,
-      lon,
-    };
-  }
-
-  const prop =
-    melhor.seg.comprimentoGeometricoKm > 0
-      ? melhor.percorridoKm / melhor.seg.comprimentoGeometricoKm
-      : 0;
-
-  let kmIni: number;
-  let kmFim: number;
-
-  if (melhor.seg.kmInicial !== null && melhor.seg.kmFinal !== null) {
-    kmIni = melhor.seg.kmInicial;
-    kmFim = melhor.seg.kmFinal;
-  } else if (melhor.seg.kmInicial !== null) {
-    kmIni = melhor.seg.kmInicial;
-    kmFim = Number((kmIni + melhor.seg.comprimentoGeometricoKm).toFixed(3));
-  } else {
-    kmIni = obra.kmInicial;
-    kmFim = obra.kmFinal;
-  }
-
-  const kmCalculado = Number((kmIni + (kmFim - kmIni) * prop).toFixed(3));
+  const foraDoEixo = melhor.distKm > DISTANCIA_MAXIMA_EIXO_KM;
+  const faixaKmTexto =
+    melhor.seg.kmInicial !== null || melhor.seg.kmFinal !== null
+      ? `KM cadastrado: ${melhor.seg.kmInicial ?? '-'} a ${melhor.seg.kmFinal ?? '-'}`
+      : 'Sem KM cadastrado no atributo deste trecho';
 
   return {
     rodovia: melhor.seg.rodovia,
     trecho: melhor.seg.trecho,
     codigoTrecho: melhor.seg.codigoTrecho,
-    kmInicial: kmIni,
-    kmFinal: kmFim,
+    kmInicial: melhor.seg.kmInicial,
+    kmFinal: melhor.seg.kmFinal,
     extensao: melhor.seg.extensao,
     situacao: melhor.seg.situacao,
-    kmCalculado,
-    estaca: formatarEstacaRodoviaria(kmCalculado),
     distanciaMetros,
-    foraDoEixo: false,
-    fonte: 'Localizador (Base local)',
-    detalheTecnico: `Distância ${distanciaMetros} m do eixo • Trecho ${melhor.seg.codigoTrecho} • Base KM ${kmIni.toFixed(3)}→${kmFim.toFixed(3)} (${(prop * 100).toFixed(1)}%).`,
+    foraDoEixo,
+    fonte: 'Base KMZ',
+    detalheTecnico: `Distância ${distanciaMetros} m do eixo • Código ${melhor.seg.codigoTrecho} • ${faixaKmTexto}.`,
     lat,
     lon,
   };
@@ -803,7 +745,7 @@ export default function App() {
 
   const [coordTesteInput, setCoordTesteInput] = useState('-26.469369, -52.530964');
   const [avisoSimulador, setAvisoSimulador] = useState('');
-  const [fichaGeoSieAtual, setFichaGeoSieAtual] = useState<ResultadoLocalizadorKM | null>(null);
+  const [fichaGeoSieAtual, setFichaGeoSieAtual] = useState<ResultadoLocalizacaoKMZ | null>(null);
 
   const registrosDoDia = useMemo(
     () =>
@@ -872,7 +814,7 @@ export default function App() {
       const salva = await processarArquivoGeoSIE(file);
       setBaseGeoSIE(salva);
       setStatusBase(
-        `Base local salva: "${salva.nomeArquivo}" (${salva.segmentos.length} trechos).`
+        `Base KMZ salva: "${salva.nomeArquivo}" (${salva.segmentos.length} trechos).`
       );
     } catch (err: any) {
       setStatusBase(err?.message || 'Erro ao processar arquivo.');
@@ -895,8 +837,8 @@ export default function App() {
           extrairGpsExif(file),
         ]);
 
-        let kmNum = obraAtiva.kmInicial;
-        let estaca = formatarEstacaRodoviaria(kmNum);
+        let kmNum = 0;
+        let estaca = 'Conferir KM';
         let coordStr = 'Sem GPS EXIF';
         let rodoviaSeg = obraAtiva.rodovia;
         let trechoSeg = obraAtiva.trecho;
@@ -908,7 +850,7 @@ export default function App() {
 
         if (gps) {
           coordStr = `${gps.lat.toFixed(6)}, ${gps.lon.toFixed(6)}`;
-          const res = localizarNaBaseLocal(gps.lat, gps.lon, baseGeoSIE, obraAtiva);
+          const res = consultarOndeCaiuNoKmz(gps.lat, gps.lon, baseGeoSIE, obraAtiva);
 
           rodoviaSeg = res.rodovia;
           trechoSeg = res.trecho;
@@ -918,9 +860,9 @@ export default function App() {
           foraDoEixo = res.foraDoEixo;
           fonteKM = res.fonte;
 
-          if (!res.foraDoEixo && res.kmCalculado !== null) {
-            kmNum = res.kmCalculado;
-            estaca = res.estaca;
+          if (!res.foraDoEixo && res.kmInicial !== null) {
+            kmNum = res.kmInicial;
+            estaca = formatarEstacaRodoviaria(kmNum);
           } else {
             estaca = 'Conferir KM';
           }
@@ -965,7 +907,7 @@ export default function App() {
       return;
     }
 
-    const res = localizarNaBaseLocal(par.lat, par.lon, baseGeoSIE, obraAtiva);
+    const res = consultarOndeCaiuNoKmz(par.lat, par.lon, baseGeoSIE, obraAtiva);
     setFichaGeoSieAtual(res);
   };
 
@@ -982,7 +924,7 @@ export default function App() {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lon = Number(pos.coords.longitude.toFixed(6));
         setCoordTesteInput(`${lat}, ${lon}`);
-        const res = localizarNaBaseLocal(lat, lon, baseGeoSIE, obraAtiva);
+        const res = consultarOndeCaiuNoKmz(lat, lon, baseGeoSIE, obraAtiva);
         setFichaGeoSieAtual(res);
         setBuscandoGps(false);
       },
@@ -1172,7 +1114,7 @@ export default function App() {
         </div>
 
         <div className="p-4 border-t border-slate-200 bg-slate-50 text-[11px] font-mono text-slate-500">
-          Localizador + Base Local ativa
+          Leitura direta da base KMZ
         </div>
       </aside>
 
@@ -1180,7 +1122,7 @@ export default function App() {
         {rota === 'inicio' && obraAtiva && (
           <section className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-              <MapPin className="w-3.5 h-3.5" /> Localizador de Coordenadas • Base Local
+              <MapPin className="w-3.5 h-3.5" /> Localização no KMZ • Sem cálculo artificial
             </div>
             <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
               Escolha uma obra para iniciar a vistoria de hoje ({formatarDataBr(hojeIso())})
@@ -1276,8 +1218,7 @@ export default function App() {
                   Base Local (KMZ / KML / GeoJSON)
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Carregue a malha da obra para localizar automaticamente KM, estaca e trecho sem
-                  depender de API externa.
+                  Carregue o seu KMZ para ver onde cada foto caiu segundo os trechos da base.
                 </p>
               </div>
               <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs cursor-pointer">
@@ -1421,10 +1362,10 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
                 <div>
                   <h3 className="text-sm font-mono font-bold uppercase text-slate-900">
-                    Localizador de Coordenadas e Fotos
+                    Onde a Foto Caiu no KMZ
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Lê o GPS EXIF das fotos ou localiza por coordenada/GPS atual na base local.
+                    Mostra o trecho encontrado no seu KMZ pelo GPS EXIF ou coordenada informada.
                   </p>
                 </div>
                 <span className="text-xs font-mono text-slate-500">
@@ -1437,7 +1378,7 @@ export default function App() {
                   <ImageIcon className="w-7 h-7 text-amber-600" />
                   <p className="text-xs font-semibold text-slate-800">
                     {processandoLote
-                      ? 'Lendo GPS EXIF e localizando na base...'
+                      ? 'Lendo GPS EXIF e verificando no KMZ...'
                       : 'Selecione uma ou várias fotos da vistoria'}
                   </p>
                   <label className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold cursor-pointer">
@@ -1455,7 +1396,7 @@ export default function App() {
                 <div className="md:col-span-6 rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="block text-[11px] font-mono font-bold uppercase text-slate-600">
-                      Localizador (LAT, LON ou GMS)
+                      Coordenada (LAT, LON ou GMS)
                     </label>
                     <button
                       type="button"
@@ -1480,7 +1421,7 @@ export default function App() {
                       onClick={handleSimularCoordenadaGeoSIE}
                       className="px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
                     >
-                      Localizar
+                      Verificar
                     </button>
                   </div>
                   {avisoSimulador ? (
@@ -1525,7 +1466,7 @@ export default function App() {
                         </span>
                       ) : (
                         <span className="font-mono text-xs font-bold text-amber-800">
-                          KM {fichaGeoSieAtual.kmCalculado?.toFixed(3)} ({fichaGeoSieAtual.estaca})
+                          Trecho {fichaGeoSieAtual.codigoTrecho}
                         </span>
                       )}
                     </div>
@@ -1536,7 +1477,7 @@ export default function App() {
                       <strong>{fichaGeoSieAtual.rodovia}</strong>
                     </div>
                     <div className="sm:col-span-2">
-                      <span className="text-slate-500 font-mono block">TRECHO</span>
+                      <span className="text-slate-500 font-mono block">TRECHO NO KMZ</span>
                       <strong>{fichaGeoSieAtual.trecho}</strong>
                     </div>
                     <div className="sm:col-span-3">
@@ -1613,7 +1554,7 @@ export default function App() {
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="block text-[10px] font-mono text-slate-500">
-                            KM Decimal (NUKM)
+                            KM Decimal
                           </label>
                           <input
                             type="text"
