@@ -553,7 +553,7 @@ function localizarNaBaseLocal(
       distanciaMetros: null,
       foraDoEixo: true,
       fonte: 'Base local vazia',
-      detalheTecnico: 'Carregue o KMZ / KML / GeoJSON na aba Base geo.sie para localizar automaticamente.',
+      detalheTecnico: 'Carregue o KMZ / KML / GeoJSON na aba Base Local para localizar automaticamente.',
       lat,
       lon,
     };
@@ -612,16 +612,29 @@ function localizarNaBaseLocal(
     melhor.seg.comprimentoGeometricoKm > 0
       ? melhor.percorridoKm / melhor.seg.comprimentoGeometricoKm
       : 0;
-  const kmIni = melhor.seg.kmInicial ?? obra.kmInicial;
-  const kmFim = melhor.seg.kmFinal ?? obra.kmFinal;
+
+  let kmIni: number;
+  let kmFim: number;
+
+  if (melhor.seg.kmInicial !== null && melhor.seg.kmFinal !== null) {
+    kmIni = melhor.seg.kmInicial;
+    kmFim = melhor.seg.kmFinal;
+  } else if (melhor.seg.kmInicial !== null) {
+    kmIni = melhor.seg.kmInicial;
+    kmFim = Number((kmIni + melhor.seg.comprimentoGeometricoKm).toFixed(3));
+  } else {
+    kmIni = obra.kmInicial;
+    kmFim = obra.kmFinal;
+  }
+
   const kmCalculado = Number((kmIni + (kmFim - kmIni) * prop).toFixed(3));
 
   return {
     rodovia: melhor.seg.rodovia,
     trecho: melhor.seg.trecho,
     codigoTrecho: melhor.seg.codigoTrecho,
-    kmInicial: melhor.seg.kmInicial,
-    kmFinal: melhor.seg.kmFinal,
+    kmInicial: kmIni,
+    kmFinal: kmFim,
     extensao: melhor.seg.extensao,
     situacao: melhor.seg.situacao,
     kmCalculado,
@@ -629,7 +642,7 @@ function localizarNaBaseLocal(
     distanciaMetros,
     foraDoEixo: false,
     fonte: 'Localizador (Base local)',
-    detalheTecnico: `Distância ${distanciaMetros} m do eixo • Trecho ${melhor.seg.codigoTrecho}.`,
+    detalheTecnico: `Distância ${distanciaMetros} m do eixo • Trecho ${melhor.seg.codigoTrecho} • Base KM ${kmIni.toFixed(3)}→${kmFim.toFixed(3)} (${(prop * 100).toFixed(1)}%).`,
     lat,
     lon,
   };
