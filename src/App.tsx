@@ -17,6 +17,8 @@ import {
   Layers,
   CheckCircle2,
   AlertCircle,
+  LocateFixed,
+  ExternalLink,
 } from 'lucide-react';
 import { exportarDocxRelatorio, FotoRegistroDocx, TextoCorridoDocx } from './exportarRelatorioDocx';
 
@@ -66,7 +68,7 @@ interface OcorrenciaVistoria extends FotoRegistroDocx {
   fonteKM?: string;
 }
 
-interface ResultadoConsultaKM {
+interface ResultadoLocalizadorKM {
   rodovia: string;
   trecho: string;
   codigoTrecho: string;
@@ -80,11 +82,13 @@ interface ResultadoConsultaKM {
   foraDoEixo: boolean;
   fonte: string;
   detalheTecnico: string;
+  lat?: number;
+  lon?: number;
 }
 
 type RotaApp = 'inicio' | 'vistoria' | 'historico' | 'obras' | 'base-geosie';
 
-const DISTANCIA_MAXIMA_EIXO_KM = 0.35;
+const DISTANCIA_MAXIMA_EIXO_KM = 0.8;
 const DB_NAME = 'fiscaliza_rodovias_sc_final_db';
 const STORE_MALHA = 'base_geosie';
 const CHAVE_MALHA = 'camada_rodovias_estaduais';
@@ -101,7 +105,7 @@ const OBRAS_INICIAIS: ObraRodoviaria[] = [
     contratada: 'Planaterra / CIDIRIOS',
     fiscal: 'Eng. Jefferson Macedo',
     kmInicial: 0,
-    kmFinal: 19.106,
+    kmFinal: 23.5,
   },
   {
     id: 'obra-sc350-abelardo-passos',
@@ -139,7 +143,7 @@ function formatarEstacaRodoviaria(km: number): string {
   return `${negativo ? '-' : ''}${kAjustado}+${String(mAjustado).padStart(3, '0')}`;
 }
 
-function limparTextoApi(valor: unknown): string {
+function limparTexto(valor: unknown): string {
   if (valor === null || valor === undefined) return '';
   return String(valor)
     .replace(/\\\//g, '/')
@@ -148,14 +152,10 @@ function limparTextoApi(valor: unknown): string {
 }
 
 function normalizarTexto(txt: string): string {
-  return limparTextoApi(txt)
+  return limparTexto(txt)
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toUpperCase();
-}
-
-function formatarSiglaRodoviaApi(rodovia: string): string {
-  return normalizarTexto(rodovia).replace(/[^A-Z0-9]/g, '');
 }
 
 function parseNumeroFlex(valor: unknown): number | null {
@@ -226,7 +226,7 @@ function extrairCelulaHtml(html: string, rotulos: string[]): string | null {
     const re = new RegExp(`<td>\\s*${rotulo}\\s*<\\/td>[\\s\\S]*?<td>(.*?)<\\/td>`, 'i');
     const m = html.match(re);
     if (m) {
-      const limpo = limparTextoApi(m[1].replace(/<[^>]+>/g, ''));
+      const limpo = limparTexto(m[1].replace(/<[^>]+>/g, ''));
       if (limpo) return limpo;
     }
   }
@@ -242,7 +242,7 @@ function lerPropObjeto(props: Record<string, any>, chaves: string[]): string | n
   for (const chave of chaves) {
     const val = mapa[normalizarTexto(chave)];
     if (val !== undefined && val !== null && String(val).trim() !== '') {
-      return limparTextoApi(val);
+      return limparTexto(val);
     }
   }
   return null;
@@ -373,8 +373,8 @@ function extrairAtributosGeoSIE(props: Record<string, any>, htmlDesc: string, fa
     '-';
 
   return {
-    rodovia: limparTextoApi(rodovia).toUpperCase(),
-    trecho: limparTextoApi(trecho),
+    rodovia: limparTexto(rodovia).toUpperCase(),
+    trecho: limparTexto(trecho),
     codigoTrecho,
     inicioTrecho: inicioTrecho || '-',
     fimTrecho: fimTrecho || '-',
@@ -533,12 +533,12 @@ function buscarMaisProximoNaLista(
   return melhor;
 }
 
-function calcularFallbackBaseLocal(
+function localizarNaBaseLocal(
   lat: number,
   lon: number,
   base: BaseGeoSIESalva | null,
   obra: ObraRodoviaria
-): ResultadoConsultaKM {
+): ResultadoLocalizadorKM {
   if (!base || !base.segmentos.length) {
     return {
       rodovia: obra.rodovia,
@@ -553,7 +553,9 @@ function calcularFallbackBaseLocal(
       distanciaMetros: null,
       foraDoEixo: true,
       fonte: 'Base local vazia',
-      detalheTecnico: 'Sem resposta da API e sem camada local carregada.',
+      detalheTecnico: 'Carregue o KMZ / KML / GeoJSON na aba Base geo.sie para localizar automaticamente.',
+      lat,
+      lon,
     };
   }
 
@@ -578,8 +580,10 @@ function calcularFallbackBaseLocal(
       estaca: 'Conferir KM',
       distanciaMetros: null,
       foraDoEixo: true,
-      fonte: 'Base local',
-      detalheTecnico: 'Sem eixo próximo.',
+      fonte: 'Localizador (Base local)',
+      detalheTecnico: 'Nenhum eixo encontrado na base local para a coordenada.',
+      lat,
+      lon,
     };
   }
 
@@ -597,8 +601,10 @@ function calcularFallbackBaseLocal(
       estaca: 'Conferir KM',
       distanciaMetros,
       foraDoEixo: true,
-      fonte: 'Base local',
-      detalheTecnico: `Distância ${distanciaMetros} m > 350 m.`,
+      fonte: 'Localizador (Base local)',
+      detalheTecnico: `Distância ${distanciaMetros} m do eixo (> 800 m). Ajuste no cartão se necessário.`,
+      lat,
+      lon,
     };
   }
 
@@ -622,81 +628,11 @@ function calcularFallbackBaseLocal(
     estaca: formatarEstacaRodoviaria(kmCalculado),
     distanciaMetros,
     foraDoEixo: false,
-    fonte: 'Base local',
-    detalheTecnico: `Distância ${distanciaMetros} m • Cód ${melhor.seg.codigoTrecho}.`,
+    fonte: 'Localizador (Base local)',
+    detalheTecnico: `Distância ${distanciaMetros} m do eixo • Trecho ${melhor.seg.codigoTrecho}.`,
+    lat,
+    lon,
   };
-}
-
-async function consultarGeoSie(
-  lat: number,
-  lon: number,
-  rodovia: string,
-  cdTrecho: string,
-  baseLocal: BaseGeoSIESalva | null,
-  obra: ObraRodoviaria
-): Promise<ResultadoConsultaKM> {
-  const sgRodovia = formatarSiglaRodoviaApi(rodovia) || 'SC156';
-  const trechoParam = (cdTrecho || '1').trim();
-  const local = calcularFallbackBaseLocal(lat, lon, baseLocal, obra);
-
-  const rotaServidor =
-    `/api/trecho-km?lng=${encodeURIComponent(String(lon))}` +
-    `&lat=${encodeURIComponent(String(lat))}` +
-    `&sgRodovia=${encodeURIComponent(sgRodovia)}` +
-    `&cdTrecho=${encodeURIComponent(trechoParam)}`;
-
-  try {
-    const resp = await fetch(rotaServidor, { method: 'GET' });
-    if (!resp.ok) {
-      return {
-        ...local,
-        detalheTecnico: `Servidor /api/trecho-km (${resp.status}) • ${local.detalheTecnico}`,
-      };
-    }
-
-    const data = (await resp.json()) as {
-      SGRODOVIA?: string;
-      NMTRECHO?: string;
-      NMRODOVIA?: string;
-      NUKM?: string | number;
-    };
-
-    const nukm = parseNumeroFlex(data?.NUKM);
-    const nmTrecho = limparTextoApi(data?.NMTRECHO) || local.trecho;
-    const nmRodovia =
-      limparTextoApi(data?.NMRODOVIA) || limparTextoApi(data?.SGRODOVIA) || obra.rodovia;
-
-    if (nukm === null) {
-      return {
-        ...local,
-        rodovia: nmRodovia,
-        trecho: nmTrecho,
-        detalheTecnico: `Sem NUKM na resposta • ${local.detalheTecnico}`,
-      };
-    }
-
-    const kmArredondado = Number(nukm.toFixed(3));
-    return {
-      rodovia: nmRodovia,
-      trecho: nmTrecho,
-      codigoTrecho: trechoParam,
-      kmInicial: local.kmInicial,
-      kmFinal: local.kmFinal,
-      extensao: local.extensao,
-      situacao: local.situacao,
-      kmCalculado: kmArredondado,
-      estaca: formatarEstacaRodoviaria(kmArredondado),
-      distanciaMetros: local.distanciaMetros,
-      foraDoEixo: false,
-      fonte: 'API geo.sie (via /api/trecho-km)',
-      detalheTecnico: `NUKM=${data.NUKM} • sgRodovia=${sgRodovia} • cdTrecho=${trechoParam}`,
-    };
-  } catch {
-    return {
-      ...local,
-      detalheTecnico: `Sem /api/trecho-km disponível • ${local.detalheTecnico}`,
-    };
-  }
 }
 
 async function extrairGpsExif(file: File): Promise<{ lat: number; lon: number } | null> {
@@ -786,12 +722,12 @@ export default function App() {
   const [drawerAberto, setDrawerAberto] = useState(false);
   const [exportando, setExportando] = useState(false);
   const [processandoLote, setProcessandoLote] = useState(false);
+  const [buscandoGps, setBuscandoGps] = useState(false);
   const inputRodoviaRef = useRef<HTMLInputElement | null>(null);
 
   const [baseGeoSIE, setBaseGeoSIE] = useState<BaseGeoSIESalva | null>(null);
   const [statusBase, setStatusBase] = useState('');
   const [filtroBase, setFiltroBase] = useState('');
-  const [cdTrechoApi, setCdTrechoApi] = useState('1');
 
   useEffect(() => {
     carregarBaseGeoSIE().then((b) => {
@@ -850,11 +786,11 @@ export default function App() {
   const [formContrato, setFormContrato] = useState('');
   const [formContratada, setFormContratada] = useState('');
   const [formKmIni, setFormKmIni] = useState('0');
-  const [formKmFim, setFormKmFim] = useState('10');
+  const [formKmFim, setFormKmFim] = useState('23.5');
 
-  const [coordTesteInput, setCoordTesteInput] = useState('-26.419130665056077, -52.53531722466062');
+  const [coordTesteInput, setCoordTesteInput] = useState('-26.469369, -52.530964');
   const [avisoSimulador, setAvisoSimulador] = useState('');
-  const [fichaGeoSieAtual, setFichaGeoSieAtual] = useState<ResultadoConsultaKM | null>(null);
+  const [fichaGeoSieAtual, setFichaGeoSieAtual] = useState<ResultadoLocalizadorKM | null>(null);
 
   const registrosDoDia = useMemo(
     () =>
@@ -891,7 +827,7 @@ export default function App() {
     setFormContrato('');
     setFormContratada('');
     setFormKmIni('0');
-    setFormKmFim('10');
+    setFormKmFim('23.5');
     setRota('obras');
     setDrawerAberto(false);
     setTimeout(() => inputRodoviaRef.current?.focus(), 60);
@@ -951,7 +887,7 @@ export default function App() {
         let coordStr = 'Sem GPS EXIF';
         let rodoviaSeg = obraAtiva.rodovia;
         let trechoSeg = obraAtiva.trecho;
-        let codTrecho = cdTrechoApi || '1';
+        let codTrecho = '-';
         let situacaoSeg = '-';
         let distEixo: number | null = null;
         let foraDoEixo = true;
@@ -959,14 +895,7 @@ export default function App() {
 
         if (gps) {
           coordStr = `${gps.lat.toFixed(6)}, ${gps.lon.toFixed(6)}`;
-          const res = await consultarGeoSie(
-            gps.lat,
-            gps.lon,
-            obraAtiva.rodovia,
-            cdTrechoApi,
-            baseGeoSIE,
-            obraAtiva
-          );
+          const res = localizarNaBaseLocal(gps.lat, gps.lon, baseGeoSIE, obraAtiva);
 
           rodoviaSeg = res.rodovia;
           trechoSeg = res.trecho;
@@ -1013,25 +942,43 @@ export default function App() {
     }
   };
 
-  const handleSimularCoordenadaGeoSIE = async () => {
+  const handleSimularCoordenadaGeoSIE = () => {
     setAvisoSimulador('');
     if (!obraAtiva) return;
 
     const par = parsearParCoordenadas(coordTesteInput);
     if (!par) {
-      setAvisoSimulador('Formato inválido. Use decimal (-26.419130, -52.535317) ou GMS.');
+      setAvisoSimulador('Formato inválido. Use decimal (-26.469369, -52.530964) ou GMS.');
       return;
     }
 
-    const res = await consultarGeoSie(
-      par.lat,
-      par.lon,
-      obraAtiva.rodovia,
-      cdTrechoApi,
-      baseGeoSIE,
-      obraAtiva
-    );
+    const res = localizarNaBaseLocal(par.lat, par.lon, baseGeoSIE, obraAtiva);
     setFichaGeoSieAtual(res);
+  };
+
+  const handleUsarGpsAtual = () => {
+    setAvisoSimulador('');
+    if (!obraAtiva || !navigator.geolocation) {
+      setAvisoSimulador('Geolocalização não disponível neste navegador.');
+      return;
+    }
+
+    setBuscandoGps(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lon = Number(pos.coords.longitude.toFixed(6));
+        setCoordTesteInput(`${lat}, ${lon}`);
+        const res = localizarNaBaseLocal(lat, lon, baseGeoSIE, obraAtiva);
+        setFichaGeoSieAtual(res);
+        setBuscandoGps(false);
+      },
+      () => {
+        setAvisoSimulador('Não foi possível obter a localização atual do aparelho.');
+        setBuscandoGps(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
   };
 
   const atualizarOcorrencia = (id: string, patch: Partial<OcorrenciaVistoria>) => {
@@ -1079,7 +1026,7 @@ export default function App() {
           </button>
           <div>
             <p className="text-[10px] font-mono font-bold uppercase tracking-widest text-amber-700">
-              Rodovias SC • geo.sie
+              Rodovias SC
             </p>
             <h1 className="text-sm font-bold text-slate-900">Diário & Vistoria</h1>
           </div>
@@ -1179,7 +1126,7 @@ export default function App() {
               },
               {
                 id: 'base-geosie' as const,
-                label: 'Base geo.sie',
+                label: 'Base Local (KMZ/KML)',
                 icon: <MapIcon className="w-4 h-4" />,
                 badge: baseGeoSIE?.segmentos.length ?? 0,
               },
@@ -1212,7 +1159,7 @@ export default function App() {
         </div>
 
         <div className="p-4 border-t border-slate-200 bg-slate-50 text-[11px] font-mono text-slate-500">
-          /api/trecho-km + Base local
+          Localizador + Base Local ativa
         </div>
       </aside>
 
@@ -1220,7 +1167,7 @@ export default function App() {
         {rota === 'inicio' && obraAtiva && (
           <section className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-              <MapPin className="w-3.5 h-3.5" /> geo.sie (NUKM • NMTRECHO • NMRODOVIA)
+              <MapPin className="w-3.5 h-3.5" /> Localizador de Coordenadas • Base Local
             </div>
             <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
               Escolha uma obra para iniciar a vistoria de hoje ({formatarDataBr(hojeIso())})
@@ -1312,9 +1259,12 @@ export default function App() {
           <section className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-lg font-bold text-slate-900">Base Local geo.sie</h2>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Base Local (KMZ / KML / GeoJSON)
+                </h2>
                 <p className="text-xs text-slate-500">
-                  Fallback local para trechos sem sinal ou quando o servidor não responder.
+                  Carregue a malha da obra para localizar automaticamente KM, estaca e trecho sem
+                  depender de API externa.
                 </p>
               </div>
               <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs cursor-pointer">
@@ -1458,21 +1408,15 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
                 <div>
                   <h3 className="text-sm font-mono font-bold uppercase text-slate-900">
-                    Fotos e Consulta geo.sie
+                    Localizador de Coordenadas e Fotos
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Lê GPS EXIF das fotos, consulta <code>trecho_km.php</code> e preenche a estaca.
+                    Lê o GPS EXIF das fotos ou localiza por coordenada/GPS atual na base local.
                   </p>
                 </div>
-                <div className="flex items-center gap-2 text-xs font-mono">
-                  <span className="text-slate-500">cdTrecho:</span>
-                  <input
-                    type="text"
-                    value={cdTrechoApi}
-                    onChange={(e) => setCdTrechoApi(e.target.value)}
-                    className="w-20 rounded-lg bg-slate-50 border border-slate-300 px-2 py-1 text-center font-bold"
-                  />
-                </div>
+                <span className="text-xs font-mono text-slate-500">
+                  {baseGeoSIE ? `${baseGeoSIE.segmentos.length} trechos na base` : 'Sem base local'}
+                </span>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
@@ -1480,7 +1424,7 @@ export default function App() {
                   <ImageIcon className="w-7 h-7 text-amber-600" />
                   <p className="text-xs font-semibold text-slate-800">
                     {processandoLote
-                      ? 'Lendo GPS EXIF e consultando NUKM...'
+                      ? 'Lendo GPS EXIF e localizando na base...'
                       : 'Selecione uma ou várias fotos da vistoria'}
                   </p>
                   <label className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold cursor-pointer">
@@ -1496,15 +1440,26 @@ export default function App() {
                 </div>
 
                 <div className="md:col-span-6 rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
-                  <label className="block text-[11px] font-mono font-bold uppercase text-slate-600">
-                    Conferir Coordenada (LAT, LON ou GMS)
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-[11px] font-mono font-bold uppercase text-slate-600">
+                      Localizador (LAT, LON ou GMS)
+                    </label>
+                    <button
+                      type="button"
+                      disabled={buscandoGps}
+                      onClick={handleUsarGpsAtual}
+                      className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-amber-800 hover:underline cursor-pointer"
+                    >
+                      <LocateFixed className="w-3.5 h-3.5" />
+                      {buscandoGps ? 'Buscando GPS...' : 'Usar GPS atual'}
+                    </button>
+                  </div>
                   <div className="flex gap-2">
                     <input
                       type="text"
                       value={coordTesteInput}
                       onChange={(e) => setCoordTesteInput(e.target.value)}
-                      placeholder="-26.419130, -52.535317"
+                      placeholder="-26.469369, -52.530964"
                       className="flex-1 rounded-xl bg-white border border-slate-300 px-3 py-2 text-xs font-mono"
                     />
                     <button
@@ -1512,7 +1467,7 @@ export default function App() {
                       onClick={handleSimularCoordenadaGeoSIE}
                       className="px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
                     >
-                      Consultar
+                      Localizar
                     </button>
                   </div>
                   {avisoSimulador ? (
@@ -1521,8 +1476,7 @@ export default function App() {
                     </p>
                   ) : (
                     <p className="text-[11px] text-slate-500 font-mono">
-                      sgRodovia={formatarSiglaRodoviaApi(obraAtiva.rodovia) || 'SC156'} • cdTrecho=
-                      {cdTrechoApi || '1'}
+                      Rodovia ativa: {obraAtiva.rodovia} • Raio do eixo: até 800 m
                     </p>
                   )}
                 </div>
@@ -1538,25 +1492,38 @@ export default function App() {
                 >
                   <div className="bg-slate-100 px-4 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-bold text-slate-900">
-                      Retorno • {fichaGeoSieAtual.fonte}
+                      Localização • {fichaGeoSieAtual.fonte}
                     </span>
-                    {fichaGeoSieAtual.foraDoEixo ? (
-                      <span className="font-mono text-xs font-bold text-rose-700">
-                        Conferir KM
-                      </span>
-                    ) : (
-                      <span className="font-mono text-xs font-bold text-amber-800">
-                        NUKM {fichaGeoSieAtual.kmCalculado?.toFixed(3)} ({fichaGeoSieAtual.estaca})
-                      </span>
-                    )}
+                    <div className="flex items-center gap-3">
+                      {fichaGeoSieAtual.lat !== undefined &&
+                        fichaGeoSieAtual.lon !== undefined && (
+                          <a
+                            href={`https://www.google.com/maps?q=${fichaGeoSieAtual.lat},${fichaGeoSieAtual.lon}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-slate-700 hover:text-slate-950"
+                          >
+                            Ver no mapa <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      {fichaGeoSieAtual.foraDoEixo ? (
+                        <span className="font-mono text-xs font-bold text-rose-700">
+                          Conferir KM
+                        </span>
+                      ) : (
+                        <span className="font-mono text-xs font-bold text-amber-800">
+                          KM {fichaGeoSieAtual.kmCalculado?.toFixed(3)} ({fichaGeoSieAtual.estaca})
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                     <div>
-                      <span className="text-slate-500 font-mono block">NMRODOVIA</span>
+                      <span className="text-slate-500 font-mono block">RODOVIA</span>
                       <strong>{fichaGeoSieAtual.rodovia}</strong>
                     </div>
                     <div className="sm:col-span-2">
-                      <span className="text-slate-500 font-mono block">NMTRECHO</span>
+                      <span className="text-slate-500 font-mono block">TRECHO</span>
                       <strong>{fichaGeoSieAtual.trecho}</strong>
                     </div>
                     <div className="sm:col-span-3">
