@@ -19,6 +19,7 @@ import {
   AlertCircle,
   LocateFixed,
   ExternalLink,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { exportarDocxRelatorio, FotoRegistroDocx, TextoCorridoDocx } from './exportarRelatorioDocx';
 
@@ -35,6 +36,7 @@ interface SegmentoGeoSIE {
   situacao: string;
   tipoPavimento: string;
   coordenadas: [number, number][];
+  comprimentoGeometricoKm: number;
 }
 
 interface BaseGeoSIESalva {
@@ -65,9 +67,11 @@ interface OcorrenciaVistoria extends FotoRegistroDocx {
   distanciaEixoMetros: number | null;
   foraDoEixo?: boolean;
   fonteKM?: string;
+  lat?: number;
+  lon?: number;
 }
 
-interface ResultadoLocalizacaoKMZ {
+interface ResultadoLocalizadorKM {
   rodovia: string;
   trecho: string;
   codigoTrecho: string;
@@ -75,6 +79,8 @@ interface ResultadoLocalizacaoKMZ {
   kmFinal: number | null;
   extensao: number | null;
   situacao: string;
+  kmCalculado: number | null;
+  estaca: string;
   distanciaMetros: number | null;
   foraDoEixo: boolean;
   fonte: string;
@@ -91,6 +97,7 @@ const STORE_MALHA = 'base_geosie';
 const CHAVE_MALHA = 'camada_rodovias_estaduais';
 const STORAGE_OBRAS = 'fiscaliza_sc_obras_final_v1';
 const STORAGE_OCORRENCIAS = 'fiscaliza_sc_ocorrencias_final_v1';
+const STORAGE_INVERTIDOS = 'fiscaliza_sc_segmentos_invertidos_v1';
 
 const OBRAS_INICIAIS: ObraRodoviaria[] = [
   {
@@ -175,6 +182,14 @@ function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): nu
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function calcularComprimentoKm(coords: [number, number][]): number {
+  let total = 0;
+  for (let i = 1; i < coords.length; i++) {
+    total += haversineKm(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1]);
+  }
+  return total;
 }
 
 function parsearCoordenadaUnica(parte: string): number | null {
@@ -410,6 +425,7 @@ function parsearGeoJsonGeoSIE(texto: string): SegmentoGeoSIE[] {
         id: `geosie-gj-${idx}-${lIdx}-${Date.now()}`,
         ...attrs,
         coordenadas: coords,
+        comprimentoGeometricoKm: calcularComprimentoKm(coords),
       });
     });
   });
@@ -468,6 +484,7 @@ async function processarArquivoGeoSIE(file: File): Promise<BaseGeoSIESalva> {
           id: `geosie-kml-${idx}-${lIdx}-${Date.now()}`,
           ...attrs,
           coordenadas: coords,
+          comprimentoGeometricoKm: calcularComprimentoKm(coords),
         });
       });
     });
@@ -486,14 +503,15 @@ async function processarArquivoGeoSIE(file: File): Promise<BaseGeoSIESalva> {
   return base;
 }
 
-function buscarTrechoMaisProximo(
+function buscarMaisProximoNaLista(
   lat: number,
   lon: number,
   lista: SegmentoGeoSIE[]
-): { seg: SegmentoGeoSIE; distKm: number } | null {
-  let melhor: { seg: SegmentoGeoSIE; distKm: number } | null = null;
+): { seg: SegmentoGeoSIE; distKm: number; percorridoKm: number } | null {
+  let melhor: { seg: SegmentoGeoSIE; distKm: number; percorridoKm: number } | null = null;
 
   for (const seg of lista) {
+    let acumulado = 0;
     for (let i = 1; i < seg.coordenadas.length; i++) {
       const [ax, ay] = seg.coordenadas[i - 1];
       const [bx, by] = seg.coordenadas[i];
@@ -506,35 +524,55 @@ function buscarTrechoMaisProximo(
       const projLon = ax + t * dx;
       const projLat = ay + t * dy;
       const distPontoKm = haversineKm(lon, lat, projLon, projLat);
+      const distTrechoKm = haversineKm(ax, ay, bx, by);
+      const percorrido = acumulado + distTrechoKm * t;
 
       if (!melhor || distPontoKm < melhor.distKm) {
-        melhor = { seg, distKm: distPontoKm };
+        melhor = { seg, distKm: distPontoKm, percorridoKm: percorrido };
       }
+      acumulado += distTrechoKm;
     }
   }
 
   return melhor;
 }
 
-function consultarOndeCaiuNoKmz(
+function segmentoEstaInvertido(seg: SegmentoGeoSIE, mapaManual: Record<string, boolean>): boolean {
+  if (seg.codigoTrecho && mapaManual[seg.codigoTrecho] !== undefined) {
+    return mapaManual[seg.codigoTrecho];
+  }
+  if (seg.coordenadas.length < 2) return false;
+  const [, latInicio] = seg.coordenadas[0];
+  const [, latFim] = seg.coordenadas[seg.coordenadas.length - 1];
+  const desc = normalizarTexto(`${seg.rodovia} ${seg.trecho} ${seg.inicioTrecho} ${seg.fimTrecho}`);
+  if (desc.includes('DIVISA') || desc.includes('SC-156')) {
+    if (latInicio < latFim) return true;
+  }
+  return false;
+}
+
+function localizarNaBaseLocal(
   lat: number,
   lon: number,
   base: BaseGeoSIESalva | null,
-  obra: ObraRodoviaria
-): ResultadoLocalizacaoKMZ {
+  obra: ObraRodoviaria,
+  mapaInvertidos: Record<string, boolean>
+): ResultadoLocalizadorKM {
   if (!base || !base.segmentos.length) {
     return {
       rodovia: obra.rodovia,
       trecho: obra.trecho,
       codigoTrecho: '-',
-      kmInicial: null,
-      kmFinal: null,
+      kmInicial: obra.kmInicial,
+      kmFinal: obra.kmFinal,
       extensao: null,
       situacao: '-',
+      kmCalculado: null,
+      estaca: 'Conferir KM',
       distanciaMetros: null,
       foraDoEixo: true,
-      fonte: 'KMZ não carregado',
-      detalheTecnico: 'Carregue o seu KMZ na aba Base Local (KMZ/KML) para identificar o trecho.',
+      fonte: 'Base local vazia',
+      detalheTecnico: 'Carregue o KMZ / KML / GeoJSON na aba Base Local (KMZ/KML).',
       lat,
       lon,
     };
@@ -545,18 +583,20 @@ function consultarOndeCaiuNoKmz(
     normalizarTexto(s.rodovia).includes(rodoviaAlvo)
   );
   const melhor =
-    buscarTrechoMaisProximo(lat, lon, porRodovia.length > 0 ? porRodovia : base.segmentos) ||
-    buscarTrechoMaisProximo(lat, lon, base.segmentos);
+    buscarMaisProximoNaLista(lat, lon, porRodovia.length > 0 ? porRodovia : base.segmentos) ||
+    buscarMaisProximoNaLista(lat, lon, base.segmentos);
 
   if (!melhor) {
     return {
       rodovia: obra.rodovia,
       trecho: obra.trecho,
       codigoTrecho: '-',
-      kmInicial: null,
-      kmFinal: null,
+      kmInicial: obra.kmInicial,
+      kmFinal: obra.kmFinal,
       extensao: null,
       situacao: '-',
+      kmCalculado: null,
+      estaca: 'Conferir KM',
       distanciaMetros: null,
       foraDoEixo: true,
       fonte: 'Base KMZ',
@@ -567,24 +607,63 @@ function consultarOndeCaiuNoKmz(
   }
 
   const distanciaMetros = Math.round(melhor.distKm * 1000);
-  const foraDoEixo = melhor.distKm > DISTANCIA_MAXIMA_EIXO_KM;
-  const faixaKmTexto =
-    melhor.seg.kmInicial !== null || melhor.seg.kmFinal !== null
-      ? `KM cadastrado: ${melhor.seg.kmInicial ?? '-'} a ${melhor.seg.kmFinal ?? '-'}`
-      : 'Sem KM cadastrado no atributo deste trecho';
+  if (melhor.distKm > DISTANCIA_MAXIMA_EIXO_KM) {
+    return {
+      rodovia: melhor.seg.rodovia,
+      trecho: melhor.seg.trecho,
+      codigoTrecho: melhor.seg.codigoTrecho,
+      kmInicial: melhor.seg.kmInicial,
+      kmFinal: melhor.seg.kmFinal,
+      extensao: melhor.seg.extensao,
+      situacao: melhor.seg.situacao,
+      kmCalculado: null,
+      estaca: 'Conferir KM',
+      distanciaMetros,
+      foraDoEixo: true,
+      fonte: 'Base KMZ',
+      detalheTecnico: `Distância ${distanciaMetros} m do eixo (> 800 m). Ajuste no cartão.`,
+      lat,
+      lon,
+    };
+  }
+
+  const invertido = segmentoEstaInvertido(melhor.seg, mapaInvertidos);
+  const propBruta =
+    melhor.seg.comprimentoGeometricoKm > 0
+      ? melhor.percorridoKm / melhor.seg.comprimentoGeometricoKm
+      : 0;
+  const prop = invertido ? Math.max(0, Math.min(1, 1 - propBruta)) : propBruta;
+
+  let kmIni: number;
+  let kmFim: number;
+
+  if (melhor.seg.kmInicial !== null && melhor.seg.kmFinal !== null) {
+    kmIni = melhor.seg.kmInicial;
+    kmFim = melhor.seg.kmFinal;
+  } else if (melhor.seg.kmInicial !== null) {
+    kmIni = melhor.seg.kmInicial;
+    kmFim = Number((kmIni + melhor.seg.comprimentoGeometricoKm).toFixed(3));
+  } else {
+    kmIni = obra.kmInicial;
+    kmFim = obra.kmFinal;
+  }
+
+  const kmCalculado = Number((kmIni + (kmFim - kmIni) * prop).toFixed(3));
 
   return {
     rodovia: melhor.seg.rodovia,
     trecho: melhor.seg.trecho,
     codigoTrecho: melhor.seg.codigoTrecho,
-    kmInicial: melhor.seg.kmInicial,
-    kmFinal: melhor.seg.kmFinal,
+    kmInicial: kmIni,
+    kmFinal: kmFim,
     extensao: melhor.seg.extensao,
     situacao: melhor.seg.situacao,
+    kmCalculado,
+    estaca: formatarEstacaRodoviaria(kmCalculado),
     distanciaMetros,
-    foraDoEixo,
+    foraDoEixo: false,
     fonte: 'Base KMZ',
-    detalheTecnico: `Distância ${distanciaMetros} m do eixo • Código ${melhor.seg.codigoTrecho} • ${faixaKmTexto}.`,
+    detalheTecnico: `Distância ${distanciaMetros} m • Trecho ${melhor.seg.codigoTrecho} • Base KM ${kmIni.toFixed(3)}→${kmFim.toFixed(3)} (${(prop * 100).toFixed(1)}%${invertido ? ' • sentido ajustado' : ''}).`,
     lat,
     lon,
   };
@@ -684,6 +763,24 @@ export default function App() {
   const [statusBase, setStatusBase] = useState('');
   const [filtroBase, setFiltroBase] = useState('');
 
+  const [mapaInvertidos, setMapaInvertidos] = useState<Record<string, boolean>>(() => {
+    try {
+      const s = localStorage.getItem(STORAGE_INVERTIDOS);
+      if (s) return JSON.parse(s);
+    } catch {
+      // ignora
+    }
+    return {};
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_INVERTIDOS, JSON.stringify(mapaInvertidos));
+    } catch {
+      // ignora
+    }
+  }, [mapaInvertidos]);
+
   useEffect(() => {
     carregarBaseGeoSIE().then((b) => {
       if (b) setBaseGeoSIE(b);
@@ -743,9 +840,9 @@ export default function App() {
   const [formKmIni, setFormKmIni] = useState('0');
   const [formKmFim, setFormKmFim] = useState('23.5');
 
-  const [coordTesteInput, setCoordTesteInput] = useState('-26.469369, -52.530964');
+  const [coordTesteInput, setCoordTesteInput] = useState('-26.475681, -52.526986');
   const [avisoSimulador, setAvisoSimulador] = useState('');
-  const [fichaGeoSieAtual, setFichaGeoSieAtual] = useState<ResultadoLocalizacaoKMZ | null>(null);
+  const [fichaGeoSieAtual, setFichaGeoSieAtual] = useState<ResultadoLocalizadorKM | null>(null);
 
   const registrosDoDia = useMemo(
     () =>
@@ -823,6 +920,51 @@ export default function App() {
     }
   };
 
+  const recalcularFotosDoDia = (novoMapa: Record<string, boolean>) => {
+    if (!obraAtiva) return;
+    setOcorrencias((prev) =>
+      prev.map((oc) => {
+        if (oc.obraId !== obraAtiva.id || oc.dataVistoria !== dataVistoria) return oc;
+        if (oc.lat === undefined || oc.lon === undefined) return oc;
+        const res = localizarNaBaseLocal(oc.lat, oc.lon, baseGeoSIE, obraAtiva, novoMapa);
+        if (!res.foraDoEixo && res.kmCalculado !== null) {
+          return {
+            ...oc,
+            kmNumerico: res.kmCalculado,
+            kmEstaca: res.estaca,
+            foraDoEixo: false,
+          };
+        }
+        return oc;
+      })
+    );
+  };
+
+  const alternarSentidoTrecho = (codigoTrecho: string) => {
+    if (!codigoTrecho || codigoTrecho === '-') return;
+    const seg = baseGeoSIE?.segmentos.find((s) => s.codigoTrecho === codigoTrecho);
+    const atual = seg ? segmentoEstaInvertido(seg, mapaInvertidos) : !!mapaInvertidos[codigoTrecho];
+    const novoMapa = { ...mapaInvertidos, [codigoTrecho]: !atual };
+    setMapaInvertidos(novoMapa);
+    recalcularFotosDoDia(novoMapa);
+    if (
+      fichaGeoSieAtual &&
+      fichaGeoSieAtual.lat !== undefined &&
+      fichaGeoSieAtual.lon !== undefined &&
+      obraAtiva
+    ) {
+      setFichaGeoSieAtual(
+        localizarNaBaseLocal(
+          fichaGeoSieAtual.lat,
+          fichaGeoSieAtual.lon,
+          baseGeoSIE,
+          obraAtiva,
+          novoMapa
+        )
+      );
+    }
+  };
+
   const handleProcessarFotosEmLote = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (!files.length || !obraAtiva) return;
@@ -850,7 +992,7 @@ export default function App() {
 
         if (gps) {
           coordStr = `${gps.lat.toFixed(6)}, ${gps.lon.toFixed(6)}`;
-          const res = consultarOndeCaiuNoKmz(gps.lat, gps.lon, baseGeoSIE, obraAtiva);
+          const res = localizarNaBaseLocal(gps.lat, gps.lon, baseGeoSIE, obraAtiva, mapaInvertidos);
 
           rodoviaSeg = res.rodovia;
           trechoSeg = res.trecho;
@@ -860,9 +1002,9 @@ export default function App() {
           foraDoEixo = res.foraDoEixo;
           fonteKM = res.fonte;
 
-          if (!res.foraDoEixo && res.kmInicial !== null) {
-            kmNum = res.kmInicial;
-            estaca = formatarEstacaRodoviaria(kmNum);
+          if (!res.foraDoEixo && res.kmCalculado !== null) {
+            kmNum = res.kmCalculado;
+            estaca = res.estaca;
           } else {
             estaca = 'Conferir KM';
           }
@@ -887,6 +1029,8 @@ export default function App() {
           distanciaEixoMetros: distEixo,
           foraDoEixo,
           fonteKM,
+          lat: gps?.lat,
+          lon: gps?.lon,
         });
       }
 
@@ -903,11 +1047,11 @@ export default function App() {
 
     const par = parsearParCoordenadas(coordTesteInput);
     if (!par) {
-      setAvisoSimulador('Formato inválido. Use decimal (-26.469369, -52.530964) ou GMS.');
+      setAvisoSimulador('Formato inválido. Use decimal (-26.475681, -52.526986) ou GMS.');
       return;
     }
 
-    const res = consultarOndeCaiuNoKmz(par.lat, par.lon, baseGeoSIE, obraAtiva);
+    const res = localizarNaBaseLocal(par.lat, par.lon, baseGeoSIE, obraAtiva, mapaInvertidos);
     setFichaGeoSieAtual(res);
   };
 
@@ -924,7 +1068,7 @@ export default function App() {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lon = Number(pos.coords.longitude.toFixed(6));
         setCoordTesteInput(`${lat}, ${lon}`);
-        const res = consultarOndeCaiuNoKmz(lat, lon, baseGeoSIE, obraAtiva);
+        const res = localizarNaBaseLocal(lat, lon, baseGeoSIE, obraAtiva, mapaInvertidos);
         setFichaGeoSieAtual(res);
         setBuscandoGps(false);
       },
@@ -1114,7 +1258,7 @@ export default function App() {
         </div>
 
         <div className="p-4 border-t border-slate-200 bg-slate-50 text-[11px] font-mono text-slate-500">
-          Leitura direta da base KMZ
+          KM individual por coordenada
         </div>
       </aside>
 
@@ -1122,7 +1266,7 @@ export default function App() {
         {rota === 'inicio' && obraAtiva && (
           <section className="rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-2xs">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-              <MapPin className="w-3.5 h-3.5" /> Localização no KMZ • Sem cálculo artificial
+              <MapPin className="w-3.5 h-3.5" /> Localizador de KM por Foto • Base KMZ
             </div>
             <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
               Escolha uma obra para iniciar a vistoria de hoje ({formatarDataBr(hojeIso())})
@@ -1218,7 +1362,7 @@ export default function App() {
                   Base Local (KMZ / KML / GeoJSON)
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Carregue o seu KMZ para ver onde cada foto caiu segundo os trechos da base.
+                  Carregue o seu KMZ para calcular a estaca individual de cada fotografia.
                 </p>
               </div>
               <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs cursor-pointer">
@@ -1362,10 +1506,10 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
                 <div>
                   <h3 className="text-sm font-mono font-bold uppercase text-slate-900">
-                    Onde a Foto Caiu no KMZ
+                    Localizador de Coordenadas e Fotos
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Mostra o trecho encontrado no seu KMZ pelo GPS EXIF ou coordenada informada.
+                    Calcula o KM individual de cada foto a partir do GPS EXIF e da base KMZ.
                   </p>
                 </div>
                 <span className="text-xs font-mono text-slate-500">
@@ -1378,7 +1522,7 @@ export default function App() {
                   <ImageIcon className="w-7 h-7 text-amber-600" />
                   <p className="text-xs font-semibold text-slate-800">
                     {processandoLote
-                      ? 'Lendo GPS EXIF e verificando no KMZ...'
+                      ? 'Lendo GPS EXIF e localizando no KMZ...'
                       : 'Selecione uma ou várias fotos da vistoria'}
                   </p>
                   <label className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold cursor-pointer">
@@ -1413,7 +1557,7 @@ export default function App() {
                       type="text"
                       value={coordTesteInput}
                       onChange={(e) => setCoordTesteInput(e.target.value)}
-                      placeholder="-26.469369, -52.530964"
+                      placeholder="-26.475681, -52.526986"
                       className="flex-1 rounded-xl bg-white border border-slate-300 px-3 py-2 text-xs font-mono"
                     />
                     <button
@@ -1421,7 +1565,7 @@ export default function App() {
                       onClick={handleSimularCoordenadaGeoSIE}
                       className="px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
                     >
-                      Verificar
+                      Localizar
                     </button>
                   </div>
                   {avisoSimulador ? (
@@ -1449,6 +1593,15 @@ export default function App() {
                       Localização • {fichaGeoSieAtual.fonte}
                     </span>
                     <div className="flex items-center gap-3">
+                      {fichaGeoSieAtual.codigoTrecho !== '-' && (
+                        <button
+                          type="button"
+                          onClick={() => alternarSentidoTrecho(fichaGeoSieAtual.codigoTrecho)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-slate-300 text-[11px] font-mono font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                        >
+                          <ArrowLeftRight className="w-3 h-3" /> Inverter sentido
+                        </button>
+                      )}
                       {fichaGeoSieAtual.lat !== undefined &&
                         fichaGeoSieAtual.lon !== undefined && (
                           <a
@@ -1466,7 +1619,7 @@ export default function App() {
                         </span>
                       ) : (
                         <span className="font-mono text-xs font-bold text-amber-800">
-                          Trecho {fichaGeoSieAtual.codigoTrecho}
+                          KM {fichaGeoSieAtual.kmCalculado?.toFixed(3)} ({fichaGeoSieAtual.estaca})
                         </span>
                       )}
                     </div>
